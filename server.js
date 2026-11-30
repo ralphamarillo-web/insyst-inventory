@@ -1,24 +1,27 @@
+require("dotenv").config();
+require("dns").setServers(["8.8.8.8", "1.1.1.1"]);
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { MongoClient } = require("mongodb");
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC = path.join(__dirname, "public");
-const USERS_FILE = path.join(__dirname, "data", "users.json");
+const SESSION_HOURS = 8;
 
+if (!process.env.MONGODB_URI) {
+  console.error("Missing MONGODB_URI. Add it to your .env file.");
+  process.exit(1);
+}
+const client = new MongoClient(process.env.MONGODB_URI);
+let usersCol, productsCol, actsCol, sessionsCol;
+const NO_ID = { projection: { _id: 0 } };
+
+const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 function hash(password, salt = crypto.randomBytes(16).toString("hex")) {
   return { salt, hash: crypto.scryptSync(password, salt, 64).toString("hex") };
 }
-function loadUsers() {
-  if (!fs.existsSync(USERS_FILE)) {
-    fs.mkdirSync(path.dirname(USERS_FILE), { recursive: true });
-    const admin = { id: 1, name: "Stephen Escasa", email: "admin@insyst.ph", role: "Administrator", ...hash("admin123") };
-    fs.writeFileSync(USERS_FILE, JSON.stringify([admin], null, 2));
-  }
-  return JSON.parse(fs.readFileSync(USERS_FILE, "utf8"));
-}
-const saveUsers = (u) => fs.writeFileSync(USERS_FILE, JSON.stringify(u, null, 2));
 const publicUser = (u) => ({ id: u.id, name: u.name, role: u.role });
 
 function send(res, status, data) {
@@ -33,36 +36,74 @@ function readBody(req) {
   });
 }
 
-const PRODUCTS_FILE = path.join(__dirname, "data", "products.json");
-const ACTS_FILE = path.join(__dirname, "data", "activities.json");
-function loadJson(file, seed) {
-  if (!fs.existsSync(file)) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(seed(), null, 2)); }
-  return JSON.parse(fs.readFileSync(file, "utf8"));
-}
-const saveJson = (f, d) => fs.writeFileSync(f, JSON.stringify(d, null, 2));
 const seedProducts = () => [
   ["P001", "A4 Bond Paper", "Paper", 3, 132], ["P002", "USB Flash Drive", "File handling", 1850, 15],
   ["P003", "DDR4 64 GB", "Hardware", 3000, 4], ["P004", "Desk", "Stationery", 13000, 3],
   ["P005", "Printer", "Printing", 29000, 32], ["P006", "Ballpen (box)", "Stationery", 180, 7],
   ["P007", "Stapler", "Stationery", 250, 40], ["P008", "Notebook", "Paper", 45, 25],
-].map(([id, name, category, price, qty]) => ({ id, name, category, price, qty, archived: false }));
+].map(([id, name, category, price, qty]) => ({ id, name, category, price, qty, reorder: 10, archived: false }));
 const seedActs = () => [
   ["A4 Bond Paper", "+20 units", "Stephen", 0.3], ["USB Flash Drive", "+5 units", "Stephen", 2.5],
   ["DDR4 64 GB", "+3 units", "Ethan", 13], ["Desk", "+1 unit", "Ethan", 16], ["Printer", "+8 units", "John", 18],
 ].map(([product, activity, by, h]) => ({ product, activity, by, at: new Date(Date.now() - h * 3600e3).toISOString() }));
-function log(product, activity, by) {
-  const a = loadJson(ACTS_FILE, seedActs);
-  a.unshift({ product, activity, by: String(by || "Unknown").split(" ")[0], at: new Date().toISOString() });
-  saveJson(ACTS_FILE, a.slice(0, 100));
+
+async function log(product, activity, by) {
+  await actsCol.insertOne({ product, activity, by: String(by || "Unknown").split(" ")[0], at: new Date().toISOString() });
 }
 const unitsText = (n) => `${n} ${Math.abs(n) === 1 ? "unit" : "units"}`;
 function checkProduct(b) {
   const name = String(b.name || "").trim(), category = String(b.category || "").trim(), price = Number(b.price), qty = Number(b.qty);
+  const reorder = b.reorder === undefined || b.reorder === "" ? 10 : Number(b.reorder);
   if (!name || !category) return { error: "Name and category are required." };
   if (b.price === undefined || b.price === "" || !(price >= 0)) return { error: "Price must be 0 or more." };
   if (b.qty === undefined || b.qty === "" || !Number.isInteger(qty) || qty < 0) return { error: "Quantity must be a whole number, 0 or more." };
-  return { value: { name, category, price, qty } };
+  if (!Number.isInteger(reorder) || reorder < 0) return { error: "Reorder level must be a whole number, 0 or more." };
+  return { value: { name, category, price, qty, reorder } };
 }
+
+async function seedAdmin() {
+  if (await usersCol.findOne({ role: "Administrator" })) return;
+  await usersCol.insertOne({
+    id: 1,
+    name: process.env.ADMIN_NAME || "Stephen Escasa",
+    email: (process.env.ADMIN_EMAIL || "admin@insyst.ph").toLowerCase(),
+    role: "Administrator",
+    createdAt: new Date().toISOString(),
+    ...hash(process.env.ADMIN_PASSWORD || "admin123"),
+  });
+}
+async function connectDb() {
+  await client.connect();
+  const db = client.db("insyst");
+  usersCol = db.collection("users");
+  productsCol = db.collection("products");
+  actsCol = db.collection("activities");
+  sessionsCol = db.collection("sessions");
+  await usersCol.createIndex({ email: 1 }, { unique: true });
+  await productsCol.createIndex({ id: 1 }, { unique: true });
+  await sessionsCol.createIndex({ tokenHash: 1 }, { unique: true });
+  await sessionsCol.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+  await seedAdmin();
+  if ((await productsCol.countDocuments()) === 0) await productsCol.insertMany(seedProducts());
+  if ((await actsCol.countDocuments()) === 0) await actsCol.insertMany(seedActs());
+  console.log("Connected to MongoDB");
+}
+
+async function startSession(u) {
+  const token = crypto.randomBytes(32).toString("hex");
+  await sessionsCol.insertOne({ tokenHash: sha(token), userId: u.id, expiresAt: new Date(Date.now() + SESSION_HOURS * 3600e3) });
+  return token;
+}
+async function getAuth(req) {
+  const h = req.headers.authorization || "";
+  if (!h.startsWith("Bearer ")) return null;
+  const token = h.slice(7);
+  const s = await sessionsCol.findOne({ tokenHash: sha(token), expiresAt: { $gt: new Date() } });
+  if (!s) return null;
+  const user = await usersCol.findOne({ id: s.userId }, NO_ID);
+  return user ? { user, token } : null;
+}
+const isAdmin = (u) => u.role === "Administrator";
 
 async function api(req, res) {
   const u = new URL(req.url, "http://localhost"), p = u.pathname.split("/").filter(Boolean);
@@ -71,63 +112,128 @@ async function api(req, res) {
     try { body = await readBody(req); } catch { return send(res, 400, { error: "Request body must be valid JSON." }); }
   }
   if (p[1] === "login" || p[1] === "register") return auth(req, res, p[1], body);
-  if (p[1] === "products") return products(req, res, p, u, body);
+
+  const a = await getAuth(req);
+  if (!a) return send(res, 401, { error: "Please log in again." });
+  const me = a.user;
+
+  if (p[1] === "me" && req.method === "GET") return send(res, 200, { user: publicUser(me) });
+  if (p[1] === "logout" && req.method === "POST") {
+    await sessionsCol.deleteOne({ tokenHash: sha(a.token) });
+    return send(res, 200, { message: "Logged out." });
+  }
+  if (p[1] === "products") return products(req, res, p, u, body, me);
+  if (p[1] === "users") return users(req, res, p, body, me);
   if (p[1] === "activities" && req.method === "GET") {
-    const n = Math.min(Math.max(parseInt(u.searchParams.get("limit")) || 5, 1), 100);
-    return send(res, 200, loadJson(ACTS_FILE, seedActs).slice(0, n));
+    const n = Math.min(Math.max(parseInt(u.searchParams.get("limit")) || 5, 1), 500);
+    return send(res, 200, await actsCol.find({}, NO_ID).sort({ at: -1 }).limit(n).toArray());
   }
   send(res, 404, { error: "Endpoint not found." });
 }
 
-function auth(req, res, action, body) {
+async function auth(req, res, action, body) {
   if (req.method !== "POST") return send(res, 405, { error: "Use POST for this endpoint." });
-  const email = String(body.email || "").trim().toLowerCase(), password = String(body.password || ""), users = loadUsers();
+  const email = String(body.email || "").trim().toLowerCase(), password = String(body.password || "");
   if (action === "login") {
     if (!email || !password) return send(res, 400, { error: "Email and password are required." });
-    const u = users.find((x) => x.email === email);
+    const u = await usersCol.findOne({ email });
     const ok = u && crypto.timingSafeEqual(Buffer.from(hash(password, u.salt).hash), Buffer.from(u.hash));
     if (!ok) return send(res, 401, { error: "Email or password is incorrect." });
-    return send(res, 200, { message: "Login successful.", user: publicUser(u) });
+    return send(res, 200, { message: "Login successful.", user: publicUser(u), token: await startSession(u) });
   }
   const name = String(body.name || "").trim();
   if (!name || !email || !password) return send(res, 400, { error: "Name, email and password are required." });
   if (!/^\S+@\S+\.\S+$/.test(email)) return send(res, 400, { error: "Enter a valid email address." });
   if (password.length < 6) return send(res, 400, { error: "Password must be at least 6 characters." });
-  if (users.some((x) => x.email === email)) return send(res, 409, { error: "That email is already registered." });
-  const u = { id: Date.now(), name, email, role: "Staff", ...hash(password) };
-  users.push(u); saveUsers(users);
-  send(res, 201, { message: "Account created.", user: publicUser(u) });
+  const u = { id: Date.now(), name, email, role: "Staff", createdAt: new Date().toISOString(), ...hash(password) };
+  try { await usersCol.insertOne(u); }
+  catch (e) { if (e.code === 11000) return send(res, 409, { error: "That email is already registered." }); throw e; }
+  send(res, 201, { message: "Account created.", user: publicUser(u), token: await startSession(u) });
 }
 
-function products(req, res, p, u, body) {
-  const all = loadJson(PRODUCTS_FILE, seedProducts), id = p[2], act = p[3], m = req.method;
+async function users(req, res, p, body, me) {
+  if (!isAdmin(me)) return send(res, 403, { error: "Only administrators can manage users." });
+  const m = req.method;
+  if (!p[2]) {
+    if (m !== "GET") return send(res, 405, { error: "Method not allowed." });
+    const list = await usersCol.find({}, { projection: { _id: 0, id: 1, name: 1, email: 1, role: 1, createdAt: 1 } }).sort({ id: 1 }).toArray();
+    return send(res, 200, list);
+  }
+  const id = Number(p[2]);
+  const target = await usersCol.findOne({ id }, NO_ID);
+  if (!target) return send(res, 404, { error: "User not found." });
+  const admins = await usersCol.countDocuments({ role: "Administrator" });
+
+  if (m === "PUT") {
+    const role = body.role;
+    if (!["Administrator", "Staff"].includes(role)) return send(res, 400, { error: "Role must be Administrator or Staff." });
+    if (target.id === me.id) return send(res, 400, { error: "You can't change your own role." });
+    if (target.role === "Administrator" && role !== "Administrator" && admins <= 1) return send(res, 400, { error: "There must be at least one administrator." });
+    await usersCol.updateOne({ id }, { $set: { role } });
+    await log("User: " + target.name, "Role changed to " + role, me.name);
+    return send(res, 200, { id, name: target.name, email: target.email, role, createdAt: target.createdAt });
+  }
+  if (m === "DELETE") {
+    if (target.id === me.id) return send(res, 400, { error: "You can't delete your own account." });
+    if (target.role === "Administrator" && admins <= 1) return send(res, 400, { error: "You can't delete the last administrator." });
+    await usersCol.deleteOne({ id });
+    await sessionsCol.deleteMany({ userId: id });
+    await log("User: " + target.name, "Account deleted", me.name);
+    return send(res, 200, { message: "User deleted." });
+  }
+  send(res, 405, { error: "Method not allowed." });
+}
+
+async function products(req, res, p, u, body, me) {
+  const id = p[2], act = p[3], m = req.method;
+  const adminOnly = () => (isAdmin(me) ? false : (send(res, 403, { error: "Only administrators can do that." }), true));
   if (!id) {
-    if (m === "GET") return send(res, 200, all.filter((x) => x.archived === (u.searchParams.get("archived") === "true")));
+    if (m === "GET") {
+      const archived = u.searchParams.get("archived") === "true";
+      if (archived && adminOnly()) return;
+      return send(res, 200, await productsCol.find({ archived }, NO_ID).sort({ id: 1 }).toArray());
+    }
     if (m === "POST") {
       const c = checkProduct(body); if (c.error) return send(res, 400, { error: c.error });
-      const n = all.reduce((mx, x) => Math.max(mx, parseInt(x.id.slice(1))), 0) + 1;
+      const ids = await productsCol.find({}, { projection: { id: 1, _id: 0 } }).toArray();
+      const n = ids.reduce((mx, x) => Math.max(mx, parseInt(x.id.slice(1))), 0) + 1;
       const prod = { id: "P" + String(n).padStart(3, "0"), ...c.value, archived: false };
-      all.push(prod); saveJson(PRODUCTS_FILE, all); log(prod.name, "+" + unitsText(prod.qty), body.by);
+      await productsCol.insertOne(prod); delete prod._id;
+      await log(prod.name, "+" + unitsText(prod.qty), me.name);
       return send(res, 201, prod);
     }
     return send(res, 405, { error: "Method not allowed." });
   }
-  const prod = all.find((x) => x.id === id);
+  const prod = await productsCol.findOne({ id }, NO_ID);
   if (!prod) return send(res, 404, { error: "Product not found." });
   if (!act && m === "GET") return send(res, 200, prod);
   if (!act && m === "PUT") {
     const c = checkProduct(body); if (c.error) return send(res, 400, { error: c.error });
-    const diff = c.value.qty - prod.qty; Object.assign(prod, c.value); saveJson(PRODUCTS_FILE, all);
-    log(prod.name, diff ? (diff > 0 ? "+" : "") + unitsText(diff) : "Details updated", body.by);
+    const diff = c.value.qty - prod.qty;
+    await productsCol.updateOne({ id }, { $set: c.value }); Object.assign(prod, c.value);
+    await log(prod.name, diff ? (diff > 0 ? "+" : "") + unitsText(diff) : "Details updated", me.name);
     return send(res, 200, prod);
   }
   if (!act && m === "DELETE") {
-    prod.archived = true; saveJson(PRODUCTS_FILE, all); log(prod.name, "Archived", u.searchParams.get("by"));
+    if (adminOnly()) return;
+    await productsCol.updateOne({ id }, { $set: { archived: true } }); prod.archived = true;
+    await log(prod.name, "Archived", me.name);
     return send(res, 200, { message: "Product archived.", product: prod });
   }
   if (act === "restore" && m === "POST") {
-    prod.archived = false; saveJson(PRODUCTS_FILE, all); log(prod.name, "Restored", body.by);
+    if (adminOnly()) return;
+    await productsCol.updateOne({ id }, { $set: { archived: false } }); prod.archived = false;
+    await log(prod.name, "Restored", me.name);
     return send(res, 200, prod);
+  }
+  if (act === "adjust" && m === "POST") {
+    const delta = Number(body.delta);
+    if (!Number.isInteger(delta) || delta === 0) return send(res, 400, { error: "Enter a whole number that is not 0." });
+    const r = await productsCol.updateOne({ id, qty: { $gte: Math.max(0, -delta) } }, { $inc: { qty: delta } });
+    if (!r.matchedCount) return send(res, 400, { error: `Not enough stock. Only ${unitsText(prod.qty)} available.` });
+    const reason = String(body.reason || "").trim().slice(0, 40);
+    await log(prod.name, (delta > 0 ? "+" : "") + unitsText(delta) + (reason ? ` (${reason})` : ""), me.name);
+    return send(res, 200, await productsCol.findOne({ id }, NO_ID));
   }
   send(res, 405, { error: "Method not allowed." });
 }
@@ -144,5 +250,13 @@ function serve(req, res) {
   });
 }
 
-http.createServer((req, res) => (req.url.startsWith("/api/") ? api(req, res) : serve(req, res)))
-  .listen(PORT, () => console.log(`InSyst running at http://localhost:${PORT}`));
+connectDb().then(() => {
+  http.createServer((req, res) => {
+    if (req.url.startsWith("/api/")) {
+      api(req, res).catch((err) => { console.error(err); send(res, 500, { error: "Server error. Try again." }); });
+    } else serve(req, res);
+  }).listen(PORT, () => console.log(`InSyst running at http://localhost:${PORT}`));
+}).catch((err) => {
+  console.error("Could not connect to MongoDB:", err.message);
+  process.exit(1);
+});

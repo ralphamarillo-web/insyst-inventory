@@ -1,0 +1,43 @@
+$kind: http-request
+name: Login
+method: POST
+url: '{{base_url}}/api/login'
+order: 1000
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |-
+    {
+      "email": "admin@insyst.ph",
+      "password": "admin123"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Test 1: Status code is 200
+      pm.test("Status code is 200", function () {
+          pm.response.to.have.status(200);
+      });
+
+      // Test 2: Response has a message field
+      pm.test("Response has success message", function () {
+          const json = pm.response.json();
+          pm.expect(json.message).to.eql("Login successful.");
+      });
+
+      // Test 3: Response contains user object
+      pm.test("Response contains user object", function () {
+          const json = pm.response.json();
+          pm.expect(json.user).to.be.an("object");
+          pm.expect(json.user).to.have.property("id");
+          pm.expect(json.user).to.have.property("name");
+          pm.expect(json.user).to.have.property("role");
+      });
+
+      // Test 4: Response time is acceptable
+      pm.test("Response time is less than 500ms", function () {
+          pm.expect(pm.response.responseTime).to.be.below(500);
+      });

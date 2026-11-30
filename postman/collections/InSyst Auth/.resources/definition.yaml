@@ -1,0 +1,5 @@
+$kind: collection
+name: InSyst Auth
+description: |-
+  Login and Register API tests for the InSyst inventory system.
+  Make sure your server is running first: node server.js

@@ -22,5 +22,21 @@
     "role": "Staff",
     "salt": "aa59183e2f4c555481ba53db075948df",
     "hash": "9e2aa3d41ecf2c643c0bbe9f9c8e4acbff67f6789c94d9ad4d7bbb99f5f57cba6657064d2883c498ca2d3afac0ce5009b7bee6549c8045cddb1be1eb57f2e66e"
+  },
+  {
+    "id": 1795599292089,
+    "name": "Ralph Stephen",
+    "email": "ralphs@gmail.com",
+    "role": "Staff",
+    "salt": "f2a188de0c25c321efa266e1c3fe8e00",
+    "hash": "e9d3308d640f2a9e63f251da991046d405a606e29ab6e1dd0f259f35cf6ea3b0f72f373bc38f6bd689b2769cbdab6b22a4f82983d5a95273235cdd62e747fc95"
+  },
+  {
+    "id": 1795601163131,
+    "name": "Test User",
+    "email": "test@insyst.ph",
+    "role": "Staff",
+    "salt": "9c97ad88971b8e379de65b3c329eb423",
+    "hash": "80755d2bdbdfc3aa9d99ca8ef065cb843e77ee23ff614686c1d1b94bdfd62790b2b202aa06f7373c4fd2ecb5ac4201425eaec5299006d8399f8b9365d6f39796"
   }
 ]

@@ -1,26 +1,45 @@
 const LOGO = "images/logo.png";
+const DEFAULT_LOW = 10, PER_PAGE = 5, LOG_PER_PAGE = 10;
+const AUTH_KEY = "insyst_auth";
+
+const auth = {
+  get() { try { return JSON.parse(localStorage.getItem(AUTH_KEY)); } catch { return null; } },
+  set(u, token) { localStorage.setItem(AUTH_KEY, JSON.stringify({ user: u, token })); },
+  clear() { localStorage.removeItem(AUTH_KEY); localStorage.removeItem("insyst_session"); },
+};
 
 async function call(method, url, body) {
+  const a = auth.get();
+  const headers = { "Content-Type": "application/json" };
+  if (a?.token) headers.Authorization = "Bearer " + a.token;
   let res;
   try {
-    res = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+    res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
   } catch { throw new Error("Cannot reach the server. Start it with: node server.js"); }
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !url.startsWith("/api/login") && !url.startsWith("/api/register")) {
+    auth.clear(); user = null; verified = false; location.hash = "#/login";
+    throw new Error("Please log in again.");
+  }
   if (!res.ok) throw new Error(data.error || "Something went wrong.");
   return data;
 }
 const post = (url, body) => call("POST", url, body);
 const db = {
-  async login(email, password) { const d = await post("/api/login", { email, password }); localStorage.setItem("insyst_session", JSON.stringify(d.user)); return d.user; },
-  async register(name, email, password) { const d = await post("/api/register", { name, email, password }); localStorage.setItem("insyst_session", JSON.stringify(d.user)); return d.user; },
-  async session() { try { return JSON.parse(localStorage.getItem("insyst_session")); } catch { return null; } },
-  async logout() { localStorage.removeItem("insyst_session"); },
+  async login(email, password) { const d = await post("/api/login", { email, password }); auth.set(d.user, d.token); return d.user; },
+  async register(name, email, password) { const d = await post("/api/register", { name, email, password }); auth.set(d.user, d.token); return d.user; },
+  me: () => call("GET", "/api/me"),
+  async logout() { try { await post("/api/logout"); } catch { } auth.clear(); },
   getProducts: (archived = false) => call("GET", "/api/products?archived=" + archived),
   getProduct: (id) => call("GET", "/api/products/" + id),
-  saveProduct: (d, by) => d.id ? call("PUT", "/api/products/" + d.id, { ...d, by }) : call("POST", "/api/products", { ...d, by }),
-  archiveProduct: (id, by) => call("DELETE", `/api/products/${id}?by=${encodeURIComponent(by)}`),
-  restoreProduct: (id, by) => call("POST", `/api/products/${id}/restore`, { by }),
+  saveProduct: (d) => d.id ? call("PUT", "/api/products/" + d.id, d) : call("POST", "/api/products", d),
+  archiveProduct: (id) => call("DELETE", "/api/products/" + id),
+  restoreProduct: (id) => post(`/api/products/${id}/restore`),
+  adjustProduct: (id, delta, reason) => post(`/api/products/${id}/adjust`, { delta, reason }),
   getActivities: (limit = 5) => call("GET", "/api/activities?limit=" + limit),
+  getUsers: () => call("GET", "/api/users"),
+  setRole: (id, role) => call("PUT", "/api/users/" + id, { role }),
+  deleteUser: (id) => call("DELETE", "/api/users/" + id),
 };
 
 const ico = (d) => `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
@@ -34,6 +53,11 @@ const IC = {
   layers: ico('<path d="M12 2l10 5-10 5L2 7l10-5z"/><path d="M2 17l10 5 10-5M2 12l10 5 10-5"/>'),
   out: ico('<path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/>'),
   undo: ico('<path d="M3 7v6h6"/><path d="M21 17a9 9 0 00-15-6.7L3 13"/>'),
+  download: ico('<path d="M12 3v12M7 10l5 5 5-5M4 21h16"/>'),
+  clock: ico('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
+  coins: ico('<path d="M12 2v20M17 6.5C16 5 14.2 4 12 4c-2.8 0-5 1.5-5 3.5S9 11 12 11.5s5 1.5 5 4S14.8 20 12 20c-2.2 0-4-1-5-2.5"/>'),
+  adjust: ico('<path d="M12 3v8M8 7h8M8 17h8"/>'),
+  users: ico('<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.9M16 3.1a4 4 0 010 7.8"/>'),
 };
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -41,8 +65,14 @@ const root = $("#root");
 const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const peso = (n) => "₱" + Number(n).toLocaleString("en-PH");
 const units = (n) => `${n} unit${n === 1 ? "" : "s"}`;
-const LOW = 10, PER_PAGE = 5;
-let user = null, state = { q: "", page: 1, cat: "", low: false, sort: { key: "id", dir: 1 } };
+const lowOf = (p) => (Number.isInteger(p.reorder) ? p.reorder : DEFAULT_LOW);
+const isLow = (p) => p.qty <= lowOf(p);
+const pageCount = (n, per) => Math.max(1, Math.ceil(n / per));
+
+let user = null, nav = 0, verified = false;
+const isAdmin = () => user?.role === "Administrator";
+const state = { q: "", page: 1, cat: "", low: false, sort: { key: "id", dir: 1 } };
+const astate = { q: "", type: "", page: 1 };
 
 function when(iso) {
   const d = new Date(iso), t = new Date();
@@ -54,7 +84,7 @@ function when(iso) {
   return d.toLocaleDateString("en-US", { month: "short", day: "numeric" }) + ", " + time;
 }
 function toast(msg) {
-  const t = document.createElement("div"); t.className = "toast"; t.textContent = msg; document.body.appendChild(t);
+  const t = document.createElement("div"); t.className = "toast"; t.setAttribute("role", "status"); t.textContent = msg; document.body.appendChild(t);
   setTimeout(() => t.remove(), 2600);
 }
 function modal(html) {
@@ -62,27 +92,83 @@ function modal(html) {
   m.addEventListener("click", e => { if (e.target === m) m.remove(); });
   document.body.appendChild(m);
   document.addEventListener("keydown", function k(e) { if (e.key === "Escape" || !m.isConnected) { m.remove(); document.removeEventListener("keydown", k); } });
-  m.querySelector("button")?.focus(); return m;
+  m.querySelector("input,select,button")?.focus(); return m;
+}
+const skeleton = () => `<div class="box"><div class="skel" style="width:35%"></div><div class="skel"></div><div class="skel"></div><div class="skel" style="width:70%"></div></div>`;
+
+function pagerHtml(total, page, per, noun) {
+  const pages = pageCount(total, per), from = (page - 1) * per, shown = Math.max(0, Math.min(per, total - from));
+  return `<div class="pager"><span>${total ? `Showing ${from + 1}-${from + shown} of ${total} ${noun}` : `Showing 0 ${noun}`}</span>
+    <div class="pg"><button data-go="prev" ${page <= 1 ? "disabled" : ""}>Previous</button>
+    ${Array.from({ length: pages }, (_, i) => `<button class="${i + 1 === page ? "on" : ""}" data-p="${i + 1}">${i + 1}</button>`).join("")}
+    <button data-go="next" ${page >= pages ? "disabled" : ""}>Next</button></div></div>`;
+}
+function bindPager(box, page, set) {
+  box.querySelector("[data-go=prev]").onclick = () => set(page - 1);
+  box.querySelector("[data-go=next]").onclick = () => set(page + 1);
+  box.querySelectorAll("[data-p]").forEach(b => b.onclick = () => set(+b.dataset.p));
 }
 
 function shell(active, title, body) {
+  const link = (k, href, icon, label) => `<a class="nav ${active === k ? "on" : ""}" href="${href}">${icon}${label}</a>`;
   root.innerHTML = `
   <div class="app">
     <aside class="side">
       <div class="brand"><img src="${LOGO}" alt=""><span>InSyst.</span></div>
       <h4>Workspace</h4>
-      <a class="nav ${active === "dash" ? "on" : ""}" href="#/dashboard">${IC.grid}Dashboard</a>
-      <a class="nav ${active === "prod" ? "on" : ""}" href="#/products">${IC.box}Products</a>
-      <a class="nav ${active === "arch" ? "on" : ""}" href="#/archived">${IC.archive}Archived</a>
+      ${link("dash", "#/dashboard", IC.grid, "Dashboard")}
+      ${link("prod", "#/products", IC.box, "Products")}
+      ${isAdmin() ? link("arch", "#/archived", IC.archive, "Archived") : ""}
+      ${link("act", "#/activity", IC.clock, "Activity log")}
+      ${isAdmin() ? link("users", "#/users", IC.users, "Users") : ""}
       <div class="foot"><b>Office Supplies</b><small>Small business workspace</small>
-        <button class="link serif" id="logout" style="color:#000;font-size:17px">${IC.out}Log out</button></div>
+        <button class="link serif" id="logout">${IC.out}Log out</button></div>
     </aside>
     <div>
       <header class="top"><h3>${title}</h3><div class="who">${esc(user.name)}<span>${esc(user.role)}</span></div></header>
       <main class="main">${body}</main>
     </div>
   </div>`;
-  $("#logout").onclick = async () => { await db.logout(); user = null; location.hash = "#/login"; };
+  $("#logout").onclick = async () => { await db.logout(); user = null; verified = false; location.hash = "#/login"; };
+}
+
+function openAdjust(p, done) {
+  let mode = 1;
+  const reasons = { 1: ["Restock", "Returned", "Correction"], "-1": ["Sold", "Damaged", "Used", "Correction"] };
+  const m = modal(`<h3>Adjust stock</h3><p class="lead">${esc(p.name)}. Now: ${units(p.qty)}</p>
+    <div class="seg"><button type="button" class="on" data-m="1">Add stock</button><button type="button" data-m="-1">Remove stock</button></div>
+    <label for="amt">Amount</label><input class="pill" id="amt" type="number" min="1" step="1" value="1">
+    <label for="why">Reason</label><select class="sel" id="why"></select>
+    <p class="note" id="prev"></p><p class="err" id="aerr" role="alert"></p>
+    <div class="btns"><button type="button" class="btn ghost" id="no">Cancel</button><button type="button" class="btn" id="ok">Save</button></div>`);
+  const amt = $("#amt", m), why = $("#why", m), prev = $("#prev", m), err = $("#aerr", m);
+  const update = () => { const n = +amt.value, next = p.qty + mode * (Number.isInteger(n) ? n : 0); prev.textContent = "New quantity: " + units(next); err.textContent = ""; };
+  const setMode = () => { why.innerHTML = reasons[mode].map(r => `<option>${r}</option>`).join(""); update(); };
+  m.querySelectorAll(".seg button").forEach(b => b.onclick = () => {
+    mode = +b.dataset.m; m.querySelectorAll(".seg button").forEach(x => x.classList.toggle("on", x === b)); setMode();
+  });
+  amt.oninput = update; setMode();
+  $("#no", m).onclick = () => m.remove();
+  $("#ok", m).onclick = async (e) => {
+    const n = +amt.value;
+    if (!Number.isInteger(n) || n < 1) return (err.textContent = "Enter a whole number of 1 or more.");
+    if (mode < 0 && n > p.qty) return (err.textContent = "You only have " + units(p.qty) + " to remove.");
+    e.target.disabled = true;
+    try { await db.adjustProduct(p.id, mode * n, why.value); m.remove(); toast("Stock updated."); done(); }
+    catch (ex) { e.target.disabled = false; err.textContent = ex.message; }
+  };
+}
+
+function exportCsv(list) {
+  const head = ["ID", "Product", "Category", "Price", "Quantity", "Reorder level", "Status"];
+  const cell = (v) => { let s = String(v); if (/^[=+\-@]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
+  const rows = list.map(p => [p.id, p.name, p.category, p.price, p.qty, lowOf(p), isLow(p) ? "Low stock" : "OK"]);
+  const csv = "\ufeff" + [head, ...rows].map(r => r.map(cell).join(",")).join("\r\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+  a.download = `insyst-products-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast(`Exported ${list.length} product${list.length === 1 ? "" : "s"}.`);
 }
 
 function loginView(mode = "login") {
@@ -108,7 +194,7 @@ function loginView(mode = "login") {
         <p class="err" id="err" role="alert"></p>
         <button class="btn wide">${reg ? "Create account" : "Log in"}</button>
         <p style="margin:18px 0 0"><button type="button" class="link" id="swap">${reg ? "Back to log in" : "Register"}</button></p>
-        ${reg ? "" : `<div class="hint">Demo account: <b>admin@insyst.ph</b> / <b>admin123</b></div>`}
+        ${reg ? "" : `<div class="hint">Demo account: <b>admin@admin.insyst</b> / <b>admin123</b></div>`}
       </form>
     </section>
   </div>`;
@@ -126,14 +212,20 @@ function loginView(mode = "login") {
     try {
       user = reg ? await db.register(name, email, pw) : await db.login(email, pw);
       if (!user) return err("Email or password is incorrect.");
+      verified = true;
       location.hash = "#/dashboard";
     } catch (ex) { err(ex.message); } finally { lb.disabled = false; }
   };
 }
 
 async function dashboardView() {
+  const t = nav; shell("dash", "Inventory management", skeleton());
   const [prods, acts] = await Promise.all([db.getProducts(), db.getActivities(5)]);
-  const total = prods.reduce((s, p) => s + p.qty, 0), low = prods.filter(p => p.qty <= LOW).length;
+  if (t !== nav) return;
+  const total = prods.reduce((s, p) => s + p.qty, 0), value = prods.reduce((s, p) => s + p.price * p.qty, 0);
+  const low = prods.filter(isLow).sort((a, b) => a.qty - b.qty);
+  const cats = Object.values(prods.reduce((a, p) => { (a[p.category] ||= { name: p.category, qty: 0, n: 0 }); a[p.category].qty += p.qty; a[p.category].n++; return a; }, {})).sort((a, b) => b.qty - a.qty);
+  const max = Math.max(1, ...cats.map(c => c.qty));
   const today = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
   shell("dash", "Inventory management", `
     <div class="head"><div><div class="crumb">Overview</div><h1>Welcome back, ${esc(user.name.split(" ")[0])}</h1>
@@ -141,17 +233,31 @@ async function dashboardView() {
     <div class="stats">
       <a class="stat" href="#/products"><div class="ic-chip">${IC.box}</div><span>Total products</span><b>${prods.length}</b><span>Products in your inventory</span></a>
       <a class="stat" href="#/products"><div class="ic-chip">${IC.layers}</div><span>Available stocks</span><b>${total.toLocaleString()}</b><span>Total units in hand</span></a>
-      <a class="stat ${low ? "warn" : ""}" href="#/products/low"><div class="ic-chip">${IC.alert}</div><span>Low-stock items</span><b>${low}</b><span>Products with ${LOW} units and lower</span></a>
+      <a class="stat ${low.length ? "warn" : ""}" href="#/products/low"><div class="ic-chip">${IC.alert}</div><span>Low-stock items</span><b>${low.length}</b><span>At or below their reorder level</span></a>
+      <a class="stat" href="#/products"><div class="ic-chip">${IC.coins}</div><span>Inventory value</span><b>${peso(value)}</b><span>Price times quantity</span></a>
     </div>
-    <h2 class="sec">Recent inventory activities</h2><p class="lead">The latest changes in your products and stocks</p>
+    <div class="cols">
+      <section class="panel"><h2 class="sec">Needs restocking</h2>
+        ${low.length ? low.slice(0, 5).map(p => `<div class="lrow"><div>${esc(p.name)}<small>${units(p.qty)} left, reorder at ${lowOf(p)}</small></div><button class="btn sm" data-adj="${p.id}">Restock</button></div>`).join("")
+      : `<p class="empty">All products are well stocked.</p>`}
+      </section>
+      <section class="panel"><h2 class="sec">Stock by category</h2>
+        ${cats.length ? cats.map(c => `<div class="lrow col"><div class="cat"><span>${esc(c.name)}</span><small>${units(c.qty)}</small></div><div class="bar"><span style="width:${Math.round(c.qty / max * 100)}%"></span></div></div>`).join("")
+      : `<p class="empty">No products yet.</p>`}
+      </section>
+    </div>
+    <div class="head"><div><h2 class="sec">Recent inventory activities</h2><p class="lead">The latest changes in your products and stocks</p></div><a href="#/activity">View all</a></div>
     <div class="box"><table><thead><tr><th>Product</th><th>Activity</th><th>Changed by</th><th>When</th></tr></thead><tbody>
       ${acts.length ? acts.map(a => `<tr><td>${esc(a.product)}</td><td>${esc(a.activity)}</td><td>${esc(a.by)}</td><td>${when(a.at)}</td></tr>`).join("")
       : `<tr><td colspan="4" class="empty">No activity yet. Add a product to get started.</td></tr>`}
     </tbody></table></div>`);
+  document.querySelectorAll("[data-adj]").forEach(b => b.onclick = () => openAdjust(prods.find(x => x.id === b.dataset.adj), dashboardView));
 }
 
 async function productsView() {
+  const t = nav; shell("prod", "Inventory management", skeleton());
   let allp = await db.getProducts();
+  if (t !== nav) return;
   const cats = [...new Set(allp.map(p => p.category))].sort();
   if (state.cat && !cats.includes(state.cat)) state.cat = "";
   shell("prod", "Inventory management", `
@@ -160,50 +266,51 @@ async function productsView() {
       <a class="btn add" href="#/products/new">${IC.plus}Add product</a></div>
     <div class="tools"><div class="sbox">${IC.search}<input class="search" id="q" placeholder="Search by Product name or ID" aria-label="Search products" value="${esc(state.q)}"></div>
       <select class="sel" id="cat" aria-label="Filter by category"><option value="">All categories</option>${cats.map(c => `<option ${c === state.cat ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
-      ${state.low ? `<button class="chip" id="lowx">Low stock only ✕</button>` : ""}</div>
+      ${state.low ? `<button class="chip" id="lowx">Low stock only ✕</button>` : ""}
+      <button class="btn ghost sm push" id="exp">${IC.download}Export CSV</button></div>
     <div class="box" id="list"></div>`);
   $("#q").oninput = (e) => { state.q = e.target.value; state.page = 1; draw(); };
   $("#cat").onchange = (e) => { state.cat = e.target.value; state.page = 1; draw(); };
   if (state.low) $("#lowx").onclick = () => location.hash = "#/products";
+  $("#exp").onclick = () => filtered().length ? exportCsv(filtered()) : toast("Nothing to export.");
   const cols = [["id", "ID"], ["name", "Product"], ["category", "Category"], ["price", "Price"], ["qty", "Quantity"]];
+  const reload = async () => { allp = await db.getProducts(); draw(); };
+
+  function filtered() {
+    const q = state.q.trim().toLowerCase(), { key, dir } = state.sort;
+    return allp.filter(p => (!q || p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)) && (!state.cat || p.category === state.cat) && (!state.low || isLow(p)))
+      .sort((a, b) => (typeof a[key] === "number" ? a[key] - b[key] : String(a[key]).localeCompare(String(b[key]))) * dir);
+  }
   draw();
 
   function draw() {
-    const q = state.q.trim().toLowerCase(), { key, dir } = state.sort;
-    const all = allp.filter(p => (!q || p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)) && (!state.cat || p.category === state.cat) && (!state.low || p.qty <= LOW))
-      .sort((a, b) => (typeof a[key] === "number" ? a[key] - b[key] : String(a[key]).localeCompare(String(b[key]))) * dir);
-    const pages = Math.max(1, Math.ceil(all.length / PER_PAGE));
-    state.page = Math.min(state.page, pages);
+    const all = filtered(), q = state.q.trim(), { key, dir } = state.sort;
+    state.page = Math.min(state.page, pageCount(all.length, PER_PAGE));
     const from = (state.page - 1) * PER_PAGE, rows = all.slice(from, from + PER_PAGE);
-    $("#list").innerHTML = `<table><thead><tr>${cols.map(([k, t]) => `<th aria-sort="${key === k ? (dir > 0 ? "ascending" : "descending") : "none"}"><button class="th" data-s="${k}">${t}${key === k ? (dir > 0 ? " ▲" : " ▼") : ""}</button></th>`).join("")}<th>Actions</th></tr></thead><tbody>
+    $("#list").innerHTML = `<table><thead><tr>${cols.map(([k, n]) => `<th aria-sort="${key === k ? (dir > 0 ? "ascending" : "descending") : "none"}"><button class="th" data-s="${k}">${n}${key === k ? (dir > 0 ? " ▲" : " ▼") : ""}</button></th>`).join("")}<th>Actions</th></tr></thead><tbody>
       ${rows.length ? rows.map(p => `<tr><td>${p.id}</td><td>${esc(p.name)}</td><td>${esc(p.category)}</td><td>${peso(p.price)}</td>
-        <td class="${p.qty <= LOW ? "low" : ""}">${units(p.qty)}</td>
-        <td><div class="act"><button data-v="${p.id}">View</button><button data-e="${p.id}">Edit</button><button class="arch" data-a="${p.id}">Archive</button></div></td></tr>`).join("")
+        <td class="${isLow(p) ? "low" : ""}">${units(p.qty)}${isLow(p) ? `<span class="badge">Low</span>` : ""}</td>
+        <td><div class="act"><button data-j="${p.id}">${IC.adjust}Adjust</button><button data-v="${p.id}">View</button><button data-e="${p.id}">Edit</button>${isAdmin() ? `<button class="arch" data-a="${p.id}">Archive</button>` : ""}</div></td></tr>`).join("")
         : `<tr><td colspan="6" class="empty">${q || state.cat || state.low ? "No products match your filters." : "No products yet. Select Add product to create one."}</td></tr>`}
-      </tbody></table>
-      <div class="pager"><span>${all.length ? `Showing ${from + 1}-${from + rows.length} of ${all.length} products` : "Showing 0 products"}</span>
-        <div class="pg"><button id="prev" ${state.page <= 1 ? "disabled" : ""}>previous</button>
-        ${Array.from({ length: pages }, (_, i) => `<button class="${i + 1 === state.page ? "on" : ""}" data-p="${i + 1}">${i + 1}</button>`).join("")}
-        <button id="next" ${state.page >= pages ? "disabled" : ""}>next</button></div></div>`;
-    $("#prev").onclick = () => { state.page--; draw(); };
-    $("#next").onclick = () => { state.page++; draw(); };
-    document.querySelectorAll("[data-p]").forEach(b => b.onclick = () => { state.page = +b.dataset.p; draw(); });
+      </tbody></table>${pagerHtml(all.length, state.page, PER_PAGE, "products")}`;
+    bindPager($("#list"), state.page, (n) => { state.page = n; draw(); });
     document.querySelectorAll("[data-s]").forEach(b => b.onclick = () => {
       state.sort = state.sort.key === b.dataset.s ? { key: b.dataset.s, dir: -state.sort.dir } : { key: b.dataset.s, dir: 1 }; draw();
     });
+    document.querySelectorAll("[data-j]").forEach(b => b.onclick = () => openAdjust(allp.find(x => x.id === b.dataset.j), reload));
     document.querySelectorAll("[data-e]").forEach(b => b.onclick = () => location.hash = "#/products/edit/" + b.dataset.e);
     document.querySelectorAll("[data-v]").forEach(b => b.onclick = () => {
       const p = allp.find(x => x.id === b.dataset.v);
-      const m = modal(`<h3>${esc(p.name)}</h3><dl><dt>ID</dt><dd>${p.id}</dd><dt>Category</dt><dd>${esc(p.category)}</dd><dt>Price</dt><dd>${peso(p.price)}</dd><dt>Quantity</dt><dd>${units(p.qty)}${p.qty <= LOW ? " (low stock)" : ""}</dd></dl><div class="btns"><button class="btn ghost" id="x">Close</button></div>`);
+      const m = modal(`<h3>${esc(p.name)}</h3><dl><dt>ID</dt><dd>${p.id}</dd><dt>Category</dt><dd>${esc(p.category)}</dd><dt>Price</dt><dd>${peso(p.price)}</dd><dt>Quantity</dt><dd>${units(p.qty)}${isLow(p) ? " (low stock)" : ""}</dd><dt>Reorder level</dt><dd>${lowOf(p)}</dd></dl><div class="btns"><button class="btn ghost" id="x">Close</button></div>`);
       $("#x", m).onclick = () => m.remove();
     });
     document.querySelectorAll("[data-a]").forEach(b => b.onclick = () => {
       const p = allp.find(x => x.id === b.dataset.a);
-      const m = modal(`<h3>Archive ${esc(p.name)}?</h3><p>It moves to the Archived page. You can restore it there.</p><div class="btns"><button class="btn ghost" id="no">Cancel</button><button class="btn" id="yes" style="background:var(--red);border-color:var(--red)">Archive</button></div>`);
+      const m = modal(`<h3>Archive ${esc(p.name)}?</h3><p>It moves to the Archived page. You can restore it there.</p><div class="btns"><button class="btn ghost" id="no">Cancel</button><button class="btn danger" id="yes">Archive</button></div>`);
       $("#no", m).onclick = () => m.remove();
       $("#yes", m).onclick = async (e) => {
         e.target.disabled = true;
-        try { await db.archiveProduct(p.id, user.name); allp = await db.getProducts(); m.remove(); toast(p.name + " archived."); draw(); }
+        try { await db.archiveProduct(p.id); m.remove(); toast(p.name + " archived."); await reload(); }
         catch (ex) { e.target.disabled = false; toast(ex.message); }
       };
     });
@@ -211,7 +318,9 @@ async function productsView() {
 }
 
 async function archivedView() {
+  const t = nav; shell("arch", "Inventory management", skeleton());
   const items = await db.getProducts(true);
+  if (t !== nav) return;
   shell("arch", "Inventory management", `
     <div class="crumb">Inventory</div><h1>Archived products</h1><p class="lead">Restore a product to put it back in your inventory.</p>
     <div class="box" style="margin-top:28px"><table><thead><tr><th>ID</th><th>Product</th><th>Category</th><th>Price</th><th>Quantity</th><th>Actions</th></tr></thead><tbody>
@@ -220,17 +329,80 @@ async function archivedView() {
       : `<tr><td colspan="6" class="empty">No archived products.</td></tr>`}</tbody></table></div>`);
   document.querySelectorAll("[data-r]").forEach(b => b.onclick = async () => {
     b.disabled = true;
-    try { await db.restoreProduct(b.dataset.r, user.name); toast("Product restored."); archivedView(); }
+    try { await db.restoreProduct(b.dataset.r); toast("Product restored."); archivedView(); }
     catch (ex) { b.disabled = false; toast(ex.message); }
   });
 }
 
+const kindOf = (a) => a.activity.startsWith("+") ? "in" : a.activity.startsWith("-") ? "out" : /^(Archived|Restored)/.test(a.activity) ? "arch" : "edit";
+const KIND = { in: ["Stock in", "ok"], out: ["Stock out", "warn"], arch: ["Archive", "mute"], edit: ["Edit", "mute"] };
+
+async function activityView() {
+  const t = nav; shell("act", "Inventory management", skeleton());
+  const all = await db.getActivities(500);
+  if (t !== nav) return;
+  shell("act", "Inventory management", `
+    <div class="crumb">Inventory</div><h1>Activity log</h1><p class="lead">Every change made to your products and stocks.</p>
+    <div class="tools"><div class="sbox">${IC.search}<input class="search" id="aq" placeholder="Search product, activity or name" aria-label="Search activity" value="${esc(astate.q)}"></div>
+      <select class="sel" id="at" aria-label="Filter by type">
+        ${[["", "All activity"], ["in", "Stock in"], ["out", "Stock out"], ["arch", "Archive and restore"], ["edit", "Edits"]].map(([v, n]) => `<option value="${v}" ${astate.type === v ? "selected" : ""}>${n}</option>`).join("")}
+      </select></div>
+    <div class="box" id="list"></div>`);
+  $("#aq").oninput = (e) => { astate.q = e.target.value; astate.page = 1; draw(); };
+  $("#at").onchange = (e) => { astate.type = e.target.value; astate.page = 1; draw(); };
+  draw();
+
+  function draw() {
+    const q = astate.q.trim().toLowerCase();
+    const list = all.filter(a => (!astate.type || kindOf(a) === astate.type) && (!q || `${a.product} ${a.activity} ${a.by}`.toLowerCase().includes(q)));
+    astate.page = Math.min(astate.page, pageCount(list.length, LOG_PER_PAGE));
+    const from = (astate.page - 1) * LOG_PER_PAGE, rows = list.slice(from, from + LOG_PER_PAGE);
+    $("#list").innerHTML = `<table><thead><tr><th>Product</th><th>Type</th><th>Activity</th><th>Changed by</th><th>When</th></tr></thead><tbody>
+      ${rows.length ? rows.map(a => { const [n, c] = KIND[kindOf(a)]; return `<tr><td>${esc(a.product)}</td><td><span class="badge ${c}" style="margin:0">${n}</span></td><td>${esc(a.activity)}</td><td>${esc(a.by)}</td><td>${when(a.at)}</td></tr>`; }).join("")
+        : `<tr><td colspan="5" class="empty">${q || astate.type ? "No activity matches your filters." : "No activity yet."}</td></tr>`}
+      </tbody></table>${pagerHtml(list.length, astate.page, LOG_PER_PAGE, "activities")}`;
+    bindPager($("#list"), astate.page, (n) => { astate.page = n; draw(); });
+  }
+}
+
+async function usersView() {
+  const t = nav; shell("users", "Inventory management", skeleton());
+  const list = await db.getUsers();
+  if (t !== nav) return;
+  const fmt = (iso) => iso ? new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "-";
+  shell("users", "Inventory management", `
+    <div class="crumb">Administration</div><h1>Users</h1><p class="lead">Manage who can use InSyst and what they can do.</p>
+    <div class="box" style="margin-top:28px"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Created</th><th>Actions</th></tr></thead><tbody>
+      ${list.length ? list.map(u => `<tr><td>${esc(u.name)}</td><td>${esc(u.email)}</td><td>${esc(u.role)}</td><td>${fmt(u.createdAt)}</td>
+        <td><div class="act">${u.id !== user.id ? `<select class="sel role" data-role="${u.id}" aria-label="Role for ${esc(u.name)}"><option ${u.role === "Staff" ? "selected" : ""}>Staff</option><option ${u.role === "Administrator" ? "selected" : ""}>Administrator</option></select><button class="arch" data-del="${u.id}">Delete</button>` : `<span>Current user</span>`}</div></td></tr>`).join("")
+      : `<tr><td colspan="5" class="empty">No users found.</td></tr>`}
+    </tbody></table></div>`);
+  document.querySelectorAll("[data-role]").forEach(s => s.onchange = async () => {
+    s.disabled = true;
+    try { await db.setRole(+s.dataset.role, s.value); toast("Role updated."); usersView(); }
+    catch (ex) { s.disabled = false; toast(ex.message); }
+  });
+  document.querySelectorAll("[data-del]").forEach(b => b.onclick = () => {
+    const u = list.find(x => x.id === +b.dataset.del);
+    const m = modal(`<h3>Delete ${esc(u.name)}?</h3><p>This removes the account and its active sessions.</p><div class="btns"><button class="btn ghost" id="no">Cancel</button><button class="btn danger" id="yes">Delete</button></div>`);
+    $("#no", m).onclick = () => m.remove();
+    $("#yes", m).onclick = async (e) => {
+      e.target.disabled = true;
+      try { await db.deleteUser(u.id); m.remove(); toast("User deleted."); usersView(); }
+      catch (ex) { e.target.disabled = false; toast(ex.message); }
+    };
+  });
+}
+
 async function formView(id) {
+  const t = nav;
+  shell("prod", "Inventory management", skeleton());
   const p = id ? await db.getProduct(id) : null;
+  if (t !== nav) return;
   if (id && !p) { location.hash = "#/products"; return; }
   shell("prod", "Inventory management", `
     <a href="#/products" style="font-size:15px">&lt; back to products</a>
-    <h1>Add / edit product</h1><p class="lead">Add a new product or update an existing product's details.</p>
+    <h1>${p ? "Edit product" : "Add product"}</h1><p class="lead">${p ? "Update product information and stock levels." : "Create a new product in your inventory."}</p>
     <form id="f" class="formcard" novalidate>
       <h3>Product details</h3><p class="lead">Keep product information and stock quantities up to date.</p>
       <div class="grid2">
@@ -238,40 +410,62 @@ async function formView(id) {
         <div><label for="cat">Category</label><input class="pill" id="cat" placeholder="Enter category" value="${p ? esc(p.category) : ""}"><div class="fe" data-f="cat"></div></div>
         <div><label for="price">Price (Peso)</label><input class="pill" id="price" type="number" min="0" step="0.01" placeholder="Enter price" value="${p ? p.price : ""}"><div class="fe" data-f="price"></div></div>
         <div><label for="qty">Quantity</label><input class="pill" id="qty" type="number" min="0" step="1" placeholder="Enter amount" value="${p ? p.qty : ""}"><div class="fe" data-f="qty"></div></div>
+        <div><label for="reorder">Reorder level</label><input class="pill" id="reorder" type="number" min="0" step="1" placeholder="10" value="${p ? lowOf(p) : 10}"><div class="fe" data-f="reorder"></div></div>
       </div>
       <div class="btns"><button type="button" class="btn ghost" id="cancel">Cancel</button><button class="btn" style="min-width:190px">${p ? "Save changes" : "Add"}</button></div>
     </form>`);
   $("#cancel").onclick = () => location.hash = "#/products";
   $("#f").onsubmit = async (e) => {
     e.preventDefault();
-    const v = { name: $("#name").value.trim(), category: $("#cat").value.trim(), price: $("#price").value, qty: $("#qty").value };
+    const v = { name: $("#name").value.trim(), category: $("#cat").value.trim(), price: $("#price").value, qty: $("#qty").value, reorder: $("#reorder").value };
     const bad = {};
     if (!v.name) bad.name = "Enter a product name.";
     if (!v.category) bad.cat = "Enter a category.";
     if (v.price === "" || +v.price < 0) bad.price = "Enter a price of 0 or more.";
     if (v.qty === "" || +v.qty < 0 || !Number.isInteger(+v.qty)) bad.qty = "Enter a whole number, 0 or more.";
+    if (v.reorder === "" || +v.reorder < 0 || !Number.isInteger(+v.reorder)) bad.reorder = "Enter a whole number, 0 or more.";
     document.querySelectorAll("[data-f]").forEach(d => { d.textContent = bad[d.dataset.f] || ""; $("#" + d.dataset.f).classList.toggle("bad", !!bad[d.dataset.f]); });
     if (Object.keys(bad).length) return;
     const sb = $("#f .btn:not(.ghost)"); sb.disabled = true;
-    try { await db.saveProduct({ id: p?.id, name: v.name, category: v.category, price: +v.price, qty: +v.qty }, user.name); } catch (ex) { sb.disabled = false; return toast(ex.message); }
-    toast(p ? "Changes saved." : "Product added.");
-    state.page = 1; location.hash = "#/products";
+    try {
+      await db.saveProduct({ id: p?.id, name: v.name, category: v.category, price: +v.price, qty: +v.qty, reorder: +v.reorder });
+      toast(p ? "Changes saved." : "Product added.");
+      state.page = 1;
+      location.hash = "#/products";
+    } catch (ex) { sb.disabled = false; toast(ex.message); }
   };
 }
 
 async function route() {
-  user = await db.session();
+  nav++;
   const h = location.hash || "#/login";
-  if (!user && h !== "#/login") { location.hash = "#/login"; return; }
-  if (user && h === "#/login") { location.hash = "#/dashboard"; return; }
-  if (h === "#/login") return loginView();
+  try {
+    if (auth.get()?.token) {
+      const d = await db.me();
+      user = d.user;
+      verified = true;
+    } else {
+      user = null;
+      verified = false;
+    }
+  } catch {
+    user = null;
+    verified = false;
+  }
+  if (!verified && h !== "#/login" && h !== "#/register") { location.hash = "#/login"; return; }
+  if (verified && (h === "#/login" || h === "#/register")) { location.hash = "#/dashboard"; return; }
+  if (h === "#/login") return loginView("login");
+  if (h === "#/register") return loginView("register");
   if (h === "#/dashboard") return dashboardView();
   if (h === "#/products" || h === "#/products/low") { state.low = h.endsWith("/low"); state.page = 1; return productsView(); }
-  if (h === "#/archived") return archivedView();
-  if (h === "#/products/new") return formView();
-  if (h.startsWith("#/products/edit/")) return formView(decodeURIComponent(h.split("/").pop()));
+  if (h === "#/archived") return isAdmin() ? archivedView() : dashboardView();
+  if (h === "#/activity") return activityView();
+  if (h === "#/users") return isAdmin() ? usersView() : dashboardView();
+  if (h === "#/products/new") return isAdmin() ? formView() : productsView();
+  if (h.startsWith("#/products/edit/")) return isAdmin() ? formView(decodeURIComponent(h.split("/").pop())) : productsView();
   location.hash = "#/dashboard";
 }
+
 addEventListener("hashchange", route);
 route();
 addEventListener("unhandledrejection", (e) => toast(e.reason?.message || "Something went wrong."));

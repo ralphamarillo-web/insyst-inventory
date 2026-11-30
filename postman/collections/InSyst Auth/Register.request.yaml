@@ -1,0 +1,50 @@
+$kind: http-request
+name: Register
+method: POST
+url: '{{base_url}}/api/register'
+order: 2000
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |-
+    {
+      "name": "Test User",
+      "email": "testuser@insyst.ph",
+      "password": "test1234"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Test 1: Status code is 201 (Created)
+      pm.test("Status code is 201 Created", function () {
+          pm.response.to.have.status(201);
+      });
+
+      // Test 2: Response has account created message
+      pm.test("Response has account created message", function () {
+          const json = pm.response.json();
+          pm.expect(json.message).to.eql("Account created.");
+      });
+
+      // Test 3: Response contains user object with correct role
+      pm.test("New user has Staff role", function () {
+          const json = pm.response.json();
+          pm.expect(json.user).to.be.an("object");
+          pm.expect(json.user.role).to.eql("Staff");
+      });
+
+      // Test 4: Response does not expose password or hash
+      pm.test("Response does not expose password", function () {
+          const json = pm.response.json();
+          pm.expect(json.user).to.not.have.property("password");
+          pm.expect(json.user).to.not.have.property("hash");
+          pm.expect(json.user).to.not.have.property("salt");
+      });
+
+      // Test 5: Response time is acceptable
+      pm.test("Response time is less than 500ms", function () {
+          pm.expect(pm.response.responseTime).to.be.below(500);
+      });

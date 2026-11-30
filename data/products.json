@@ -5,7 +5,7 @@
     "category": "Paper",
     "price": 3,
     "qty": 132,
-    "archived": true
+    "archived": false
   },
   {
     "id": "P002",
@@ -13,7 +13,7 @@
     "category": "File handling",
     "price": 1850,
     "qty": 15,
-    "archived": true
+    "archived": false
   },
   {
     "id": "P003",
@@ -93,6 +93,14 @@
     "category": "qweqwr",
     "price": 1233,
     "qty": 21,
+    "archived": false
+  },
+  {
+    "id": "P013",
+    "name": "mouse",
+    "category": "devices",
+    "price": 123,
+    "qty": 9,
     "archived": false
   }
 ]

@@ -891,3 +891,18 @@ tbody tr+tr td {
     width: 100%
   }
 }
+
+.sel.sm {
+  height: 34px;
+  font-size: 14px
+}
+
+.sel:disabled {
+  opacity: .6
+}
+
+.act button:disabled {
+  opacity: .35;
+  cursor: default;
+  background: none
+}

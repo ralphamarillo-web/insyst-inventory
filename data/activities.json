@@ -1,5 +1,23 @@
 [
   {
+    "product": "A4 Bond Paper",
+    "activity": "Restored",
+    "by": "Ralph",
+    "at": "2026-11-25T09:39:34.180Z"
+  },
+  {
+    "product": "USB Flash Drive",
+    "activity": "Restored",
+    "by": "Ralph",
+    "at": "2026-11-25T09:39:33.132Z"
+  },
+  {
+    "product": "mouse",
+    "activity": "+9 units",
+    "by": "Ralph",
+    "at": "2026-11-25T09:39:13.854Z"
+  },
+  {
     "product": "USB Flash Drive",
     "activity": "Archived",
     "by": "Stephen",
