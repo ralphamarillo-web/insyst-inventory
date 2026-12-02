@@ -215,7 +215,6 @@ async function products(req, res, p, u, body, me) {
     return send(res, 200, prod);
   }
   if (!act && m === "DELETE") {
-    if (adminOnly()) return;
     await productsCol.updateOne({ id }, { $set: { archived: true } }); prod.archived = true;
     await log(prod.name, "Archived", me.name);
     return send(res, 200, { message: "Product archived.", product: prod });
@@ -225,6 +224,13 @@ async function products(req, res, p, u, body, me) {
     await productsCol.updateOne({ id }, { $set: { archived: false } }); prod.archived = false;
     await log(prod.name, "Restored", me.name);
     return send(res, 200, prod);
+  }
+  if (act === "delete" && m === "DELETE") {
+    if (adminOnly()) return;
+    if (!prod.archived) return send(res, 400, { error: "Archive the product first." });
+    await productsCol.deleteOne({ id });
+    await log(prod.name, "Deleted permanently", me.name);
+    return send(res, 200, { message: "Product deleted." });
   }
   if (act === "adjust" && m === "POST") {
     const delta = Number(body.delta);
