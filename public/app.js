@@ -194,7 +194,7 @@ function loginView(mode = "login") {
         <p class="err" id="err" role="alert"></p>
         <button class="btn wide">${reg ? "Create account" : "Log in"}</button>
         <p style="margin:18px 0 0"><button type="button" class="link" id="swap">${reg ? "Back to log in" : "Register"}</button></p>
-        ${reg ? "" : `<div class="hint">Demo account: <b>admin@admin.insyst</b> / <b>admin123</b></div>`}
+        ${reg ? "" : `<div class="hint">Admin: <b>admin@admin.insyst</b> / <b>admin123</b></div>`}
       </form>
     </section>
   </div>`;
