@@ -9,6 +9,7 @@ const { MongoClient } = require("mongodb");
 const PORT = process.env.PORT || 3000;
 const PUBLIC = path.join(__dirname, "public");
 const SESSION_HOURS = 8;
+const MAX = { name: 60, category: 40, email: 100, password: 100, price: 1000000, qty: 100000 };
 
 if (!process.env.MONGODB_URI) {
   console.error("Missing MONGODB_URI. Add it to your .env file.");
@@ -22,7 +23,7 @@ const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 function hash(password, salt = crypto.randomBytes(16).toString("hex")) {
   return { salt, hash: crypto.scryptSync(password, salt, 64).toString("hex") };
 }
-const publicUser = (u) => ({ id: u.id, name: u.name, role: u.role });
+const publicUser = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role });
 
 function send(res, status, data) {
   res.writeHead(status, { "Content-Type": "application/json" });
@@ -41,24 +42,27 @@ const seedProducts = () => [
   ["P003", "DDR4 64 GB", "Hardware", 3000, 4], ["P004", "Desk", "Stationery", 13000, 3],
   ["P005", "Printer", "Printing", 29000, 32], ["P006", "Ballpen (box)", "Stationery", 180, 7],
   ["P007", "Stapler", "Stationery", 250, 40], ["P008", "Notebook", "Paper", 45, 25],
-].map(([id, name, category, price, qty]) => ({ id, name, category, price, qty, reorder: 10, archived: false }));
+].map(([id, name, category, price, qty]) => ({ id, name, category, price, qty, archived: false }));
 const seedActs = () => [
   ["A4 Bond Paper", "+20 units", "Stephen", 0.3], ["USB Flash Drive", "+5 units", "Stephen", 2.5],
   ["DDR4 64 GB", "+3 units", "Ethan", 13], ["Desk", "+1 unit", "Ethan", 16], ["Printer", "+8 units", "John", 18],
 ].map(([product, activity, by, h]) => ({ product, activity, by, at: new Date(Date.now() - h * 3600e3).toISOString() }));
 
 async function log(product, activity, by) {
-  await actsCol.insertOne({ product, activity, by: String(by || "Unknown").split(" ")[0], at: new Date().toISOString() });
+  await actsCol.insertOne({ product, activity, by: by.name, byEmail: by.email, at: new Date().toISOString() });
 }
 const unitsText = (n) => `${n} ${Math.abs(n) === 1 ? "unit" : "units"}`;
 function checkProduct(b) {
-  const name = String(b.name || "").trim(), category = String(b.category || "").trim(), price = Number(b.price), qty = Number(b.qty);
-  const reorder = b.reorder === undefined || b.reorder === "" ? 10 : Number(b.reorder);
+  const tidy = (s) => String(s || "").trim().replace(/\s+/g, " ");
+  const name = tidy(b.name), category = tidy(b.category), price = Number(b.price), qty = Number(b.qty);
   if (!name || !category) return { error: "Name and category are required." };
   if (b.price === undefined || b.price === "" || !(price >= 0)) return { error: "Price must be 0 or more." };
   if (b.qty === undefined || b.qty === "" || !Number.isInteger(qty) || qty < 0) return { error: "Quantity must be a whole number, 0 or more." };
-  if (!Number.isInteger(reorder) || reorder < 0) return { error: "Reorder level must be a whole number, 0 or more." };
-  return { value: { name, category, price, qty, reorder } };
+  if (name.length > MAX.name) return { error: `Product name can be up to ${MAX.name} characters.` };
+  if (category.length > MAX.category) return { error: `Category can be up to ${MAX.category} characters.` };
+  if (price > MAX.price) return { error: `Price can be up to ${MAX.price.toLocaleString("en-US")}.` };
+  if (qty > MAX.qty) return { error: `Quantity can be up to ${MAX.qty.toLocaleString("en-US")}.` };
+  return { value: { name, category, price, qty } };
 }
 
 async function seedAdmin() {
@@ -118,6 +122,7 @@ async function api(req, res) {
   const me = a.user;
 
   if (p[1] === "me" && req.method === "GET") return send(res, 200, { user: publicUser(me) });
+  if (p[1] === "me" && req.method === "PUT") return updateProfile(res, body, a);
   if (p[1] === "logout" && req.method === "POST") {
     await sessionsCol.deleteOne({ tokenHash: sha(a.token) });
     return send(res, 200, { message: "Logged out." });
@@ -145,16 +150,59 @@ async function auth(req, res, action, body) {
   if (!name || !email || !password) return send(res, 400, { error: "Name, email and password are required." });
   if (!/^\S+@\S+\.\S+$/.test(email)) return send(res, 400, { error: "Enter a valid email address." });
   if (password.length < 6) return send(res, 400, { error: "Password must be at least 6 characters." });
+  if (name.length > MAX.name) return send(res, 400, { error: `Name can be up to ${MAX.name} characters.` });
+  if (email.length > MAX.email) return send(res, 400, { error: `Email can be up to ${MAX.email} characters.` });
+  if (password.length > MAX.password) return send(res, 400, { error: `Password can be up to ${MAX.password} characters.` });
   const u = { id: Date.now(), name, email, role: "Staff", createdAt: new Date().toISOString(), ...hash(password) };
   try { await usersCol.insertOne(u); }
   catch (e) { if (e.code === 11000) return send(res, 409, { error: "That email is already registered." }); throw e; }
   send(res, 201, { message: "Account created.", user: publicUser(u), token: await startSession(u) });
 }
 
+async function updateProfile(res, body, a) {
+  const me = a.user;
+  const name = String(body.name || "").trim();
+  const current = String(body.currentPassword || ""), next = String(body.newPassword || "");
+  if (!name || name.length > MAX.name) return send(res, 400, { error: `Enter a name (up to ${MAX.name} characters).` });
+  const changes = { name };
+  if (next) {
+    if (next.length < 6 || next.length > MAX.password) return send(res, 400, { error: `New password must be 6 to ${MAX.password} characters.` });
+    const ok = current && crypto.timingSafeEqual(Buffer.from(hash(current, me.salt).hash), Buffer.from(me.hash));
+    if (!ok) return send(res, 400, { error: "Current password is incorrect." });
+    Object.assign(changes, hash(next));
+  }
+  await usersCol.updateOne({ id: me.id }, { $set: changes });
+  // A new password logs out this account on every other device
+  if (next) await sessionsCol.deleteMany({ userId: me.id, tokenHash: { $ne: sha(a.token) } });
+  await log("User: " + name, next ? "Password changed" : "Profile updated", { ...me, name });
+  send(res, 200, { user: publicUser({ ...me, ...changes }) });
+}
+
+// Shared checks for accounts the admin adds or edits
+function checkAccount(b) {
+  const name = String(b.name || "").trim(), email = String(b.email || "").trim().toLowerCase();
+  if (!name || name.length > MAX.name) return { error: `Enter a name (up to ${MAX.name} characters).` };
+  if (!/^\S+@\S+\.\S+$/.test(email) || email.length > MAX.email) return { error: "Enter a valid email address." };
+  return { value: { name, email } };
+}
+const emailTaken = (res, e) => { if (e.code !== 11000) throw e; send(res, 409, { error: "That email is already registered." }); };
+
+async function addUser(res, body, me) {
+  const c = checkAccount(body); if (c.error) return send(res, 400, { error: c.error });
+  const password = String(body.password || ""), role = body.role;
+  if (password.length < 6 || password.length > MAX.password) return send(res, 400, { error: `Password must be 6 to ${MAX.password} characters.` });
+  if (!["Administrator", "Staff"].includes(role)) return send(res, 400, { error: "Role must be Administrator or Staff." });
+  const user = { id: Date.now(), ...c.value, role, createdAt: new Date().toISOString(), ...hash(password) };
+  try { await usersCol.insertOne(user); } catch (e) { return emailTaken(res, e); }
+  await log("User: " + user.name, "Account created", me);
+  send(res, 201, publicUser(user));
+}
+
 async function users(req, res, p, body, me) {
   if (!isAdmin(me)) return send(res, 403, { error: "Only administrators can manage users." });
   const m = req.method;
   if (!p[2]) {
+    if (m === "POST") return addUser(res, body, me);
     if (m !== "GET") return send(res, 405, { error: "Method not allowed." });
     const list = await usersCol.find({}, { projection: { _id: 0, id: 1, name: 1, email: 1, role: 1, createdAt: 1 } }).sort({ id: 1 }).toArray();
     return send(res, 200, list);
@@ -164,13 +212,31 @@ async function users(req, res, p, body, me) {
   if (!target) return send(res, 404, { error: "User not found." });
   const admins = await usersCol.countDocuments({ role: "Administrator" });
 
+  if (p[3] === "password" && m === "PUT") {
+    const password = String(body.password || "");
+    if (target.id === me.id) return send(res, 400, { error: "Change your own password in My profile." });
+    if (password.length < 6 || password.length > MAX.password) return send(res, 400, { error: `Password must be 6 to ${MAX.password} characters.` });
+    await usersCol.updateOne({ id }, { $set: hash(password) });
+    await sessionsCol.deleteMany({ userId: id });
+    await log("User: " + target.name, "Password reset", me);
+    return send(res, 200, { message: "Password reset." });
+  }
+  if (p[3] === "details" && m === "PUT") {
+    if (target.id === me.id) return send(res, 400, { error: "Edit your own account in My profile." });
+    const c = checkAccount(body); if (c.error) return send(res, 400, { error: c.error });
+    try { await usersCol.updateOne({ id }, { $set: c.value }); } catch (e) { return emailTaken(res, e); }
+    await log("User: " + c.value.name, "Account edited", me);
+    return send(res, 200, publicUser({ ...target, ...c.value }));
+  }
+  if (p[3]) return send(res, 404, { error: "Endpoint not found." });
+
   if (m === "PUT") {
     const role = body.role;
     if (!["Administrator", "Staff"].includes(role)) return send(res, 400, { error: "Role must be Administrator or Staff." });
     if (target.id === me.id) return send(res, 400, { error: "You can't change your own role." });
     if (target.role === "Administrator" && role !== "Administrator" && admins <= 1) return send(res, 400, { error: "There must be at least one administrator." });
     await usersCol.updateOne({ id }, { $set: { role } });
-    await log("User: " + target.name, "Role changed to " + role, me.name);
+    await log("User: " + target.name, "Role changed to " + role, me);
     return send(res, 200, { id, name: target.name, email: target.email, role, createdAt: target.createdAt });
   }
   if (m === "DELETE") {
@@ -178,10 +244,21 @@ async function users(req, res, p, body, me) {
     if (target.role === "Administrator" && admins <= 1) return send(res, 400, { error: "You can't delete the last administrator." });
     await usersCol.deleteOne({ id });
     await sessionsCol.deleteMany({ userId: id });
-    await log("User: " + target.name, "Account deleted", me.name);
+    await log("User: " + target.name, "Account deleted", me);
     return send(res, 200, { message: "User deleted." });
   }
   send(res, 405, { error: "Method not allowed." });
+}
+
+// Blocks a repeated product name and reuses the existing spelling of a category (capitals ignored)
+async function matchExisting(value, ownId) {
+  const others = (await productsCol.find({}, NO_ID).toArray()).filter((x) => x.id !== ownId);
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  const twin = others.find((x) => same(x.name, value.name));
+  if (twin) return `"${twin.name}" already exists${twin.archived ? " in Archived" : ""}.`;
+  const cat = others.find((x) => same(x.category, value.category));
+  if (cat) value.category = cat.category;
+  return null;
 }
 
 async function products(req, res, p, u, body, me) {
@@ -195,11 +272,12 @@ async function products(req, res, p, u, body, me) {
     }
     if (m === "POST") {
       const c = checkProduct(body); if (c.error) return send(res, 400, { error: c.error });
+      const dup = await matchExisting(c.value); if (dup) return send(res, 409, { error: dup });
       const ids = await productsCol.find({}, { projection: { id: 1, _id: 0 } }).toArray();
       const n = ids.reduce((mx, x) => Math.max(mx, parseInt(x.id.slice(1))), 0) + 1;
       const prod = { id: "P" + String(n).padStart(3, "0"), ...c.value, archived: false };
       await productsCol.insertOne(prod); delete prod._id;
-      await log(prod.name, "+" + unitsText(prod.qty), me.name);
+      await log(prod.name, "+" + unitsText(prod.qty), me);
       return send(res, 201, prod);
     }
     return send(res, 405, { error: "Method not allowed." });
@@ -209,36 +287,38 @@ async function products(req, res, p, u, body, me) {
   if (!act && m === "GET") return send(res, 200, prod);
   if (!act && m === "PUT") {
     const c = checkProduct(body); if (c.error) return send(res, 400, { error: c.error });
+    const dup = await matchExisting(c.value, id); if (dup) return send(res, 409, { error: dup });
     const diff = c.value.qty - prod.qty;
     await productsCol.updateOne({ id }, { $set: c.value }); Object.assign(prod, c.value);
-    await log(prod.name, diff ? (diff > 0 ? "+" : "") + unitsText(diff) : "Details updated", me.name);
+    await log(prod.name, diff ? (diff > 0 ? "+" : "") + unitsText(diff) : "Details updated", me);
     return send(res, 200, prod);
   }
   if (!act && m === "DELETE") {
     await productsCol.updateOne({ id }, { $set: { archived: true } }); prod.archived = true;
-    await log(prod.name, "Archived", me.name);
+    await log(prod.name, "Archived", me);
     return send(res, 200, { message: "Product archived.", product: prod });
   }
   if (act === "restore" && m === "POST") {
     if (adminOnly()) return;
     await productsCol.updateOne({ id }, { $set: { archived: false } }); prod.archived = false;
-    await log(prod.name, "Restored", me.name);
+    await log(prod.name, "Restored", me);
     return send(res, 200, prod);
   }
   if (act === "delete" && m === "DELETE") {
     if (adminOnly()) return;
     if (!prod.archived) return send(res, 400, { error: "Archive the product first." });
     await productsCol.deleteOne({ id });
-    await log(prod.name, "Deleted permanently", me.name);
+    await log(prod.name, "Deleted permanently", me);
     return send(res, 200, { message: "Product deleted." });
   }
   if (act === "adjust" && m === "POST") {
     const delta = Number(body.delta);
     if (!Number.isInteger(delta) || delta === 0) return send(res, 400, { error: "Enter a whole number that is not 0." });
+    if (prod.qty + delta > MAX.qty) return send(res, 400, { error: `Quantity can be up to ${MAX.qty.toLocaleString("en-US")}.` });
     const r = await productsCol.updateOne({ id, qty: { $gte: Math.max(0, -delta) } }, { $inc: { qty: delta } });
     if (!r.matchedCount) return send(res, 400, { error: `Not enough stock. Only ${unitsText(prod.qty)} available.` });
     const reason = String(body.reason || "").trim().slice(0, 40);
-    await log(prod.name, (delta > 0 ? "+" : "") + unitsText(delta) + (reason ? ` (${reason})` : ""), me.name);
+    await log(prod.name, (delta > 0 ? "+" : "") + unitsText(delta) + (reason ? ` (${reason})` : ""), me);
     return send(res, 200, await productsCol.findOne({ id }, NO_ID));
   }
   send(res, 405, { error: "Method not allowed." });

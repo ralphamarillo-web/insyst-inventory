@@ -1,5 +1,6 @@
 const LOGO = "images/logo.png";
 const DEFAULT_LOW = 10, PER_PAGE = 5, LOG_PER_PAGE = 10;
+const MAX = { name: 60, category: 40, email: 100, password: 100, price: 1000000, qty: 100000 };
 const AUTH_KEY = "insyst_auth";
 
 const auth = {
@@ -29,6 +30,7 @@ const db = {
   async login(email, password) { const d = await post("/api/login", { email, password }); auth.set(d.user, d.token); return d.user; },
   async register(name, email, password) { const d = await post("/api/register", { name, email, password }); auth.set(d.user, d.token); return d.user; },
   me: () => call("GET", "/api/me"),
+  updateProfile: (d) => call("PUT", "/api/me", d),
   async logout() { try { await post("/api/logout"); } catch { } auth.clear(); },
   getProducts: (archived = false) => call("GET", "/api/products?archived=" + archived),
   getProduct: (id) => call("GET", "/api/products/" + id),
@@ -39,7 +41,10 @@ const db = {
   adjustProduct: (id, delta, reason) => post(`/api/products/${id}/adjust`, { delta, reason }),
   getActivities: (limit = 5) => call("GET", "/api/activities?limit=" + limit),
   getUsers: () => call("GET", "/api/users"),
+  addUser: (d) => post("/api/users", d),
+  editUser: (id, d) => call("PUT", `/api/users/${id}/details`, d),
   setRole: (id, role) => call("PUT", "/api/users/" + id, { role }),
+  resetPassword: (id, password) => call("PUT", `/api/users/${id}/password`, { password }),
   deleteUser: (id) => call("DELETE", "/api/users/" + id),
 };
 
@@ -54,9 +59,9 @@ const IC = {
   layers: ico('<path d="M12 2l10 5-10 5L2 7l10-5z"/><path d="M2 17l10 5 10-5M2 12l10 5 10-5"/>'),
   out: ico('<path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/>'),
   undo: ico('<path d="M3 7v6h6"/><path d="M21 17a9 9 0 00-15-6.7L3 13"/>'),
-  download: ico('<path d="M12 3v12M7 10l5 5 5-5M4 21h16"/>'),
   clock: ico('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
-  coins: ico('<path d="M12 2v20M17 6.5C16 5 14.2 4 12 4c-2.8 0-5 1.5-5 3.5S9 11 12 11.5s5 1.5 5 4S14.8 20 12 20c-2.2 0-4-1-5-2.5"/>'),
+  peso: ico('<path d="M7 21V3h6a5 5 0 010 10H7M4 6.5h16M4 9.5h16"/>'),
+  user: ico('<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0116 0"/>'),
   adjust: ico('<path d="M12 3v8M8 7h8M8 17h8"/>'),
   users: ico('<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.9M16 3.1a4 4 0 010 7.8"/>'),
 };
@@ -67,6 +72,7 @@ const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt
 const peso = (n) => "₱" + Number(n).toLocaleString("en-PH");
 const units = (n) => `${n} unit${n === 1 ? "" : "s"}`;
 const isLow = (p) => p.qty <= DEFAULT_LOW;
+const who = (a) => esc(a.by) + (a.byEmail ? `<br><small>${esc(a.byEmail)}</small>` : "");
 const pageCount = (n, per) => Math.max(1, Math.ceil(n / per));
 
 let user = null, nav = 0, verified = false;
@@ -96,14 +102,23 @@ function modal(html) {
 }
 const skeleton = () => `<div class="box"><div class="skel" style="width:35%"></div><div class="skel"></div><div class="skel"></div><div class="skel" style="width:70%"></div></div>`;
 
+const pwField = (id, extra) => `<div class="field"><input class="pill" id="${id}" type="password" maxlength="${MAX.password}" ${extra}><button type="button" data-eye="${id}">Show</button></div>`;
+function bindEyes(box) {
+  box.querySelectorAll("[data-eye]").forEach(b => b.onclick = () => {
+    const i = $("#" + b.dataset.eye, box), show = i.type === "password";
+    i.type = show ? "text" : "password"; b.textContent = show ? "Hide" : "Show";
+  });
+}
+
 function pagerHtml(total, page, per, noun) {
   const pages = pageCount(total, per), from = (page - 1) * per, shown = Math.max(0, Math.min(per, total - from));
   return `<div class="pager"><span>${total ? `Showing ${from + 1}-${from + shown} of ${total} ${noun}` : `Showing 0 ${noun}`}</span>
-    <div class="pg"><button data-go="prev" ${page <= 1 ? "disabled" : ""}>Previous</button>
+    ${pages < 2 ? "" : `<div class="pg"><button data-go="prev" ${page <= 1 ? "disabled" : ""}>Previous</button>
     ${Array.from({ length: pages }, (_, i) => `<button class="${i + 1 === page ? "on" : ""}" data-p="${i + 1}">${i + 1}</button>`).join("")}
-    <button data-go="next" ${page >= pages ? "disabled" : ""}>Next</button></div></div>`;
+    <button data-go="next" ${page >= pages ? "disabled" : ""}>Next</button></div>`}</div>`;
 }
 function bindPager(box, page, set) {
+  if (!box.querySelector(".pg")) return;
   box.querySelector("[data-go=prev]").onclick = () => set(page - 1);
   box.querySelector("[data-go=next]").onclick = () => set(page + 1);
   box.querySelectorAll("[data-p]").forEach(b => b.onclick = () => set(+b.dataset.p));
@@ -121,6 +136,7 @@ function shell(active, title, body) {
       ${isAdmin() ? link("arch", "#/archived", IC.archive, "Archived") : ""}
       ${link("act", "#/activity", IC.clock, "Activity log")}
       ${isAdmin() ? link("users", "#/users", IC.users, "Users") : ""}
+      ${link("me", "#/profile", IC.user, "My profile")}
       <div class="foot"><b>Office Supplies</b><small>Small business workspace</small>
         <button class="link serif" id="logout">${IC.out}Log out</button></div>
     </aside>
@@ -137,7 +153,7 @@ function openAdjust(p, done) {
   const reasons = { 1: ["Restock", "Returned", "Correction"], "-1": ["Sold", "Damaged", "Used", "Correction"] };
   const m = modal(`<h3>Adjust stock</h3><p class="lead">${esc(p.name)}. Now: ${units(p.qty)}</p>
     <div class="seg"><button type="button" class="on" data-m="1">Add stock</button><button type="button" data-m="-1">Remove stock</button></div>
-    <label for="amt">Amount</label><input class="pill" id="amt" type="number" min="1" step="1" value="1">
+    <label for="amt">Amount</label><input class="pill" id="amt" type="number" max="${MAX.qty}" min="1" step="1" value="1">
     <label for="why">Reason</label><select class="sel" id="why"></select>
     <p class="note" id="prev"></p><p class="err" id="aerr" role="alert"></p>
     <div class="btns"><button type="button" class="btn ghost" id="no">Cancel</button><button type="button" class="btn" id="ok">Save</button></div>`);
@@ -153,22 +169,11 @@ function openAdjust(p, done) {
     const n = +amt.value;
     if (!Number.isInteger(n) || n < 1) return (err.textContent = "Enter a whole number of 1 or more.");
     if (mode < 0 && n > p.qty) return (err.textContent = "You only have " + units(p.qty) + " to remove.");
+    if (mode > 0 && p.qty + n > MAX.qty) return (err.textContent = "Quantity can be up to " + MAX.qty.toLocaleString("en-US") + ".");
     e.target.disabled = true;
     try { await db.adjustProduct(p.id, mode * n, why.value); m.remove(); toast("Stock updated."); done(); }
     catch (ex) { e.target.disabled = false; err.textContent = ex.message; }
   };
-}
-
-function exportCsv(list) {
-  const head = ["ID", "Product", "Category", "Price", "Quantity", "Status"];
-  const cell = (v) => { let s = String(v); if (/^[=+\-@]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
-  const rows = list.map(p => [p.id, p.name, p.category, p.price, p.qty, isLow(p) ? "Low stock" : "OK"]);
-  const csv = "\ufeff" + [head, ...rows].map(r => r.map(cell).join(",")).join("\r\n");
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-  a.download = `insyst-products-${new Date().toISOString().slice(0, 10)}.csv`;
-  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  toast(`Exported ${list.length} product${list.length === 1 ? "" : "s"}.`);
 }
 
 function loginView(mode = "login") {
@@ -185,16 +190,15 @@ function loginView(mode = "login") {
         <p class="hi">${reg ? "Get started" : "Welcome back"}</p>
         <h1>${reg ? "Create your InSyst account" : "Log in to InSyst"}</h1>
         <p class="sub">${reg ? "Enter your details to set up access." : "Enter your information to access your inventory system."}</p>
-        ${reg ? `<label for="name">Full name</label><input class="pill" id="name" autocomplete="name">` : ""}
+        ${reg ? `<label for="name">Full name</label><input class="pill" id="name" autocomplete="name" maxlength="${MAX.name}">` : ""}
         <label for="email">Email Address</label>
-        <input class="pill" id="email" type="email" autocomplete="username" placeholder="you@example.com">
+        <input class="pill" id="email" type="email" maxlength="${MAX.email}" autocomplete="username" placeholder="you@example.com">
         <label for="pw">Password</label>
-        <div class="field"><input class="pill" id="pw" type="password" autocomplete="${reg ? "new-password" : "current-password"}" placeholder="••••••••"><button type="button" id="eye">Show</button></div>
+        <div class="field"><input class="pill" id="pw" type="password" maxlength="${MAX.password}" autocomplete="${reg ? "new-password" : "current-password"}" placeholder="••••••••"><button type="button" id="eye">Show</button></div>
         ${reg ? "" : `<button type="button" class="link dark" id="forgot">Forgot password</button>`}
         <p class="err" id="err" role="alert"></p>
         <button class="btn wide">${reg ? "Create account" : "Log in"}</button>
         <p style="margin:18px 0 0"><button type="button" class="link" id="swap">${reg ? "Back to log in" : "Register"}</button></p>
-        ${reg ? "" : `<div class="hint">Admin: <b>admin@admin.insyst</b> / <b>admin123</b></div>`}
       </form>
     </section>
   </div>`;
@@ -234,12 +238,13 @@ async function dashboardView() {
       <a class="stat" href="#/products"><div class="ic-chip">${IC.box}</div><span>Total products</span><b>${prods.length}</b><span>Products in your inventory</span></a>
       <a class="stat" href="#/products"><div class="ic-chip">${IC.layers}</div><span>Available stocks</span><b>${total.toLocaleString()}</b><span>Total units in hand</span></a>
       <a class="stat ${low.length ? "warn" : ""}" href="#/products/low"><div class="ic-chip">${IC.alert}</div><span>Low-stock items</span><b>${low.length}</b><span>${DEFAULT_LOW} units or fewer</span></a>
-      <a class="stat" href="#/products"><div class="ic-chip">${IC.coins}</div><span>Inventory value</span><b>${peso(value)}</b><span>Price times quantity</span></a>
+      <a class="stat" href="#/products"><div class="ic-chip">${IC.peso}</div><span>Inventory value</span><b>${peso(value)}</b><span>Price times quantity</span></a>
     </div>
     <div class="cols">
       <section class="panel"><h2 class="sec">Needs restocking</h2>
         ${low.length ? low.slice(0, 5).map(p => `<div class="lrow"><div>${esc(p.name)}<small>${units(p.qty)} left</small></div><button class="btn sm" data-adj="${p.id}">Restock</button></div>`).join("")
       : `<p class="empty">All products are well stocked.</p>`}
+        ${low.length > 5 ? `<a class="more" href="#/products/low">View all ${low.length} low-stock items</a>` : ""}
       </section>
       <section class="panel"><h2 class="sec">Stock by category</h2>
         ${cats.length ? cats.map(c => `<div class="lrow col"><div class="cat"><span>${esc(c.name)}</span><small>${units(c.qty)}</small></div><div class="bar"><span style="width:${Math.round(c.qty / max * 100)}%"></span></div></div>`).join("")
@@ -248,7 +253,7 @@ async function dashboardView() {
     </div>
     <div class="head"><div><h2 class="sec">Recent inventory activities</h2><p class="lead">The latest changes in your products and stocks</p></div><a href="#/activity">View all</a></div>
     <div class="box"><table><thead><tr><th>Product</th><th>Activity</th><th>Changed by</th><th>When</th></tr></thead><tbody>
-      ${acts.length ? acts.map(a => `<tr><td>${esc(a.product)}</td><td>${esc(a.activity)}</td><td>${esc(a.by)}</td><td>${when(a.at)}</td></tr>`).join("")
+      ${acts.length ? acts.map(a => `<tr><td>${esc(a.product)}</td><td>${esc(a.activity)}</td><td>${who(a)}</td><td>${when(a.at)}</td></tr>`).join("")
       : `<tr><td colspan="4" class="empty">No activity yet. Add a product to get started.</td></tr>`}
     </tbody></table></div>`);
   document.querySelectorAll("[data-adj]").forEach(b => b.onclick = () => openAdjust(prods.find(x => x.id === b.dataset.adj), dashboardView));
@@ -266,13 +271,11 @@ async function productsView() {
       <a class="btn add" href="#/products/new">${IC.plus}Add product</a></div>
     <div class="tools"><div class="sbox">${IC.search}<input class="search" id="q" placeholder="Search by Product name or ID" aria-label="Search products" value="${esc(state.q)}"></div>
       <select class="sel" id="cat" aria-label="Filter by category"><option value="">All categories</option>${cats.map(c => `<option ${c === state.cat ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
-      ${state.low ? `<button class="chip" id="lowx">Low stock only ✕</button>` : ""}
-      <button class="btn ghost sm push" id="exp">${IC.download}Export CSV</button></div>
+      ${state.low ? `<button class="chip" id="lowx">Low stock only ✕</button>` : ""}</div>
     <div class="box" id="list"></div>`);
   $("#q").oninput = (e) => { state.q = e.target.value; state.page = 1; draw(); };
   $("#cat").onchange = (e) => { state.cat = e.target.value; state.page = 1; draw(); };
   if (state.low) $("#lowx").onclick = () => location.hash = "#/products";
-  $("#exp").onclick = () => filtered().length ? exportCsv(filtered()) : toast("Nothing to export.");
   const cols = [["id", "ID"], ["name", "Product"], ["category", "Category"], ["price", "Price"], ["qty", "Quantity"]];
   const reload = async () => { allp = await db.getProducts(); draw(); };
 
@@ -290,7 +293,7 @@ async function productsView() {
     $("#list").innerHTML = `<table><thead><tr>${cols.map(([k, n]) => `<th aria-sort="${key === k ? (dir > 0 ? "ascending" : "descending") : "none"}"><button class="th" data-s="${k}">${n}${key === k ? (dir > 0 ? " ▲" : " ▼") : ""}</button></th>`).join("")}<th>Actions</th></tr></thead><tbody>
       ${rows.length ? rows.map(p => `<tr><td>${p.id}</td><td>${esc(p.name)}</td><td>${esc(p.category)}</td><td>${peso(p.price)}</td>
         <td class="${isLow(p) ? "low" : ""}">${units(p.qty)}${isLow(p) ? `<span class="badge">Low</span>` : ""}</td>
-        <td><div class="act"><button data-j="${p.id}">${IC.adjust}Adjust</button><button data-v="${p.id}">View</button><button data-e="${p.id}">Edit</button><button class="arch" data-a="${p.id}">Archive</button></div></td></tr>`).join("")
+        <td><div class="act"><button data-j="${p.id}">${IC.adjust}Adjust</button><button data-e="${p.id}">Edit</button><button class="arch" data-a="${p.id}">Archive</button></div></td></tr>`).join("")
         : `<tr><td colspan="6" class="empty">${q || state.cat || state.low ? "No products match your filters." : "No products yet. Select Add product to create one."}</td></tr>`}
       </tbody></table>${pagerHtml(all.length, state.page, PER_PAGE, "products")}`;
     bindPager($("#list"), state.page, (n) => { state.page = n; draw(); });
@@ -299,11 +302,6 @@ async function productsView() {
     });
     document.querySelectorAll("[data-j]").forEach(b => b.onclick = () => openAdjust(allp.find(x => x.id === b.dataset.j), reload));
     document.querySelectorAll("[data-e]").forEach(b => b.onclick = () => location.hash = "#/products/edit/" + b.dataset.e);
-    document.querySelectorAll("[data-v]").forEach(b => b.onclick = () => {
-      const p = allp.find(x => x.id === b.dataset.v);
-      const m = modal(`<h3>${esc(p.name)}</h3><dl><dt>ID</dt><dd>${p.id}</dd><dt>Category</dt><dd>${esc(p.category)}</dd><dt>Price</dt><dd>${peso(p.price)}</dd><dt>Quantity</dt><dd>${units(p.qty)}${isLow(p) ? " (low stock)" : ""}</dd></dl><div class="btns"><button class="btn ghost" id="x">Close</button></div>`);
-      $("#x", m).onclick = () => m.remove();
-    });
     document.querySelectorAll("[data-a]").forEach(b => b.onclick = () => {
       const p = allp.find(x => x.id === b.dataset.a);
       const m = modal(`<h3>Archive ${esc(p.name)}?</h3><p>It moves to the Archived page. An administrator can restore it there.</p><div class="btns"><button class="btn ghost" id="no">Cancel</button><button class="btn danger" id="yes">Archive</button></div>`);
@@ -364,15 +362,44 @@ async function activityView() {
 
   function draw() {
     const q = astate.q.trim().toLowerCase();
-    const list = all.filter(a => (!astate.type || kindOf(a) === astate.type) && (!q || `${a.product} ${a.activity} ${a.by}`.toLowerCase().includes(q)));
+    const list = all.filter(a => (!astate.type || kindOf(a) === astate.type) && (!q || `${a.product} ${a.activity} ${a.by} ${a.byEmail || ""}`.toLowerCase().includes(q)));
     astate.page = Math.min(astate.page, pageCount(list.length, LOG_PER_PAGE));
     const from = (astate.page - 1) * LOG_PER_PAGE, rows = list.slice(from, from + LOG_PER_PAGE);
     $("#list").innerHTML = `<table><thead><tr><th>Product</th><th>Type</th><th>Activity</th><th>Changed by</th><th>When</th></tr></thead><tbody>
-      ${rows.length ? rows.map(a => { const [n, c] = KIND[kindOf(a)]; return `<tr><td>${esc(a.product)}</td><td><span class="badge ${c}" style="margin:0">${n}</span></td><td>${esc(a.activity)}</td><td>${esc(a.by)}</td><td>${when(a.at)}</td></tr>`; }).join("")
+      ${rows.length ? rows.map(a => { const [n, c] = KIND[kindOf(a)]; return `<tr><td>${esc(a.product)}</td><td><span class="badge ${c}" style="margin:0">${n}</span></td><td>${esc(a.activity)}</td><td>${who(a)}</td><td>${when(a.at)}</td></tr>`; }).join("")
         : `<tr><td colspan="5" class="empty">${q || astate.type ? "No activity matches your filters." : "No activity yet."}</td></tr>`}
       </tbody></table>${pagerHtml(list.length, astate.page, LOG_PER_PAGE, "activities")}`;
     bindPager($("#list"), astate.page, (n) => { astate.page = n; draw(); });
   }
+}
+
+// Add user (u is null) or edit a user's name and email
+function openUser(u, done) {
+  const m = modal(`<h3>${u ? "Edit user" : "Add user"}</h3>
+    <form novalidate>
+      <label for="un">Full name</label><input class="pill" id="un" maxlength="${MAX.name}" value="${u ? esc(u.name) : ""}">
+      <label for="ue">Email Address</label><input class="pill" id="ue" type="email" maxlength="${MAX.email}" value="${u ? esc(u.email) : ""}">
+      ${u ? "" : `<label for="up">Temporary password</label>${pwField("up", 'autocomplete="new-password"')}
+      <label for="ur">Role</label><select class="sel" id="ur"><option>Staff</option><option>Administrator</option></select>`}
+      <p class="err" id="uerr" role="alert"></p>
+      <div class="btns"><button type="button" class="btn ghost" id="no">Cancel</button><button class="btn" id="yes">${u ? "Save" : "Add"}</button></div>
+    </form>`);
+  bindEyes(m);
+  $("#no", m).onclick = () => m.remove();
+  $("form", m).onsubmit = async (e) => {
+    e.preventDefault();
+    const err = (t) => $("#uerr", m).textContent = t;
+    const d = { name: $("#un", m).value.trim(), email: $("#ue", m).value.trim() };
+    if (!d.name) return err("Enter a full name.");
+    if (!/^\S+@\S+\.\S+$/.test(d.email)) return err("Enter a valid email address.");
+    if (!u) {
+      d.password = $("#up", m).value; d.role = $("#ur", m).value;
+      if (d.password.length < 6) return err("Use a password with at least 6 characters.");
+    }
+    const sb = $("#yes", m); sb.disabled = true;
+    try { await (u ? db.editUser(u.id, d) : db.addUser(d)); m.remove(); toast(u ? "User updated." : "User added."); done(); }
+    catch (ex) { sb.disabled = false; err(ex.message); }
+  };
 }
 
 async function usersView() {
@@ -381,16 +408,38 @@ async function usersView() {
   if (t !== nav) return;
   const fmt = (iso) => iso ? new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "-";
   shell("users", "Inventory management", `
-    <div class="crumb">Administration</div><h1>Users</h1><p class="lead">Manage who can use InSyst and what they can do.</p>
+    <div class="crumb">Administration</div>
+    <div class="head"><div><h1>Users</h1><p class="lead">Manage who can use InSyst and what they can do.</p></div>
+      <button class="btn add" id="adduser">${IC.plus}Add user</button></div>
     <div class="box" style="margin-top:28px"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Created</th><th>Actions</th></tr></thead><tbody>
       ${list.length ? list.map(u => `<tr><td>${esc(u.name)}</td><td>${esc(u.email)}</td><td>${esc(u.role)}</td><td>${fmt(u.createdAt)}</td>
-        <td><div class="act">${u.id !== user.id ? `<select class="sel role" data-role="${u.id}" aria-label="Role for ${esc(u.name)}"><option ${u.role === "Staff" ? "selected" : ""}>Staff</option><option ${u.role === "Administrator" ? "selected" : ""}>Administrator</option></select><button class="arch" data-del="${u.id}">Delete</button>` : `<span>Current user</span>`}</div></td></tr>`).join("")
+        <td><div class="act">${u.id !== user.id ? `<select class="sel role" data-role="${u.id}" aria-label="Role for ${esc(u.name)}"><option ${u.role === "Staff" ? "selected" : ""}>Staff</option><option ${u.role === "Administrator" ? "selected" : ""}>Administrator</option></select><button data-edit="${u.id}">Edit</button><button data-pw="${u.id}">Reset password</button><button class="arch" data-del="${u.id}">Delete</button>` : `<span>Current user</span>`}</div></td></tr>`).join("")
       : `<tr><td colspan="5" class="empty">No users found.</td></tr>`}
     </tbody></table></div>`);
+  $("#adduser").onclick = () => openUser(null, usersView);
+  document.querySelectorAll("[data-edit]").forEach(b => b.onclick = () => openUser(list.find(x => x.id === +b.dataset.edit), usersView));
   document.querySelectorAll("[data-role]").forEach(s => s.onchange = async () => {
     s.disabled = true;
     try { await db.setRole(+s.dataset.role, s.value); toast("Role updated."); usersView(); }
     catch (ex) { s.disabled = false; toast(ex.message); }
+  });
+  document.querySelectorAll("[data-pw]").forEach(b => b.onclick = () => {
+    const u = list.find(x => x.id === +b.dataset.pw);
+    const m = modal(`<h3>Reset password for ${esc(u.name)}</h3><p class="lead">They will be logged out and must use the new password.</p>
+      <label for="np">New password</label>${pwField("np", 'autocomplete="new-password"')}
+      <label for="np2">Confirm new password</label>${pwField("np2", 'autocomplete="new-password"')}
+      <p class="err" id="perr" role="alert"></p>
+      <div class="btns"><button class="btn ghost" id="no">Cancel</button><button class="btn" id="yes">Reset</button></div>`);
+    bindEyes(m);
+    $("#no", m).onclick = () => m.remove();
+    $("#yes", m).onclick = async (e) => {
+      const pw = $("#np", m).value, err = $("#perr", m);
+      if (pw.length < 6) return (err.textContent = "Use at least 6 characters.");
+      if (pw !== $("#np2", m).value) return (err.textContent = "The passwords do not match.");
+      e.target.disabled = true;
+      try { await db.resetPassword(u.id, pw); m.remove(); toast("Password reset."); }
+      catch (ex) { e.target.disabled = false; err.textContent = ex.message; }
+    };
   });
   document.querySelectorAll("[data-del]").forEach(b => b.onclick = () => {
     const u = list.find(x => x.id === +b.dataset.del);
@@ -407,31 +456,42 @@ async function usersView() {
 async function formView(id) {
   const t = nav;
   shell("prod", "Inventory management", skeleton());
-  const p = id ? await db.getProduct(id) : null;
+  const [p, all] = await Promise.all([id ? db.getProduct(id) : null, db.getProducts()]);
   if (t !== nav) return;
   if (id && !p) { location.hash = "#/products"; return; }
+  const cats = [...new Set([...all.map(x => x.category), ...(p ? [p.category] : [])])].sort();
+  const NEW = "__new__";
   shell("prod", "Inventory management", `
     <a href="#/products" style="font-size:15px">&lt; back to products</a>
     <h1>${p ? "Edit product" : "Add product"}</h1><p class="lead">${p ? "Update product information and stock levels." : "Create a new product in your inventory."}</p>
     <form id="f" class="formcard" novalidate>
       <h3>Product details</h3><p class="lead">Keep product information and stock quantities up to date.</p>
       <div class="grid2">
-        <div><label for="name">Product name</label><input class="pill" id="name" placeholder="Enter name" value="${p ? esc(p.name) : ""}"><div class="fe" data-f="name"></div></div>
-        <div><label for="cat">Category</label><input class="pill" id="cat" placeholder="Enter category" value="${p ? esc(p.category) : ""}"><div class="fe" data-f="cat"></div></div>
-        <div><label for="price">Price (Peso)</label><input class="pill" id="price" type="number" min="0" step="0.01" placeholder="Enter price" value="${p ? p.price : ""}"><div class="fe" data-f="price"></div></div>
-        <div><label for="qty">Quantity</label><input class="pill" id="qty" type="number" min="0" step="1" placeholder="Enter amount" value="${p ? p.qty : ""}"><div class="fe" data-f="qty"></div></div>
+        <div><label for="name">Product name</label><input class="pill" id="name" maxlength="${MAX.name}" placeholder="Enter name" value="${p ? esc(p.name) : ""}"><div class="fe" data-f="name"></div></div>
+        <div><label for="cat">Category</label><select class="pill" id="cat"><option value="">Select category</option>${cats.map(c => `<option value="${esc(c)}" ${p?.category === c ? "selected" : ""}>${esc(c)}</option>`).join("")}<option value="${NEW}">+ Add new category</option></select>
+          <input class="pill newcat" id="newcat" maxlength="${MAX.category}" placeholder="Enter new category" aria-label="New category name" hidden><div class="fe" data-f="cat"></div></div>
+        <div><label for="price">Price (Peso)</label><input class="pill" id="price" type="number" max="${MAX.price}" min="0" step="0.01" placeholder="Enter price" value="${p ? p.price : ""}"><div class="fe" data-f="price"></div></div>
+        <div><label for="qty">Quantity</label><input class="pill" id="qty" type="number" max="${MAX.qty}" min="0" step="1" placeholder="Enter amount" value="${p ? p.qty : ""}"><div class="fe" data-f="qty"></div></div>
       </div>
       <div class="btns"><button type="button" class="btn ghost" id="cancel">Cancel</button><button class="btn" style="min-width:190px">${p ? "Save changes" : "Add"}</button></div>
     </form>`);
   $("#cancel").onclick = () => location.hash = "#/products";
+  $("#cat").onchange = () => { const on = $("#cat").value === NEW; $("#newcat").hidden = !on; if (on) $("#newcat").focus(); };
+  $("#f").oninput = (e) => {
+    const key = e.target.id === "newcat" ? "cat" : e.target.id, msg = $(`[data-f="${key}"]`);
+    if (msg) { msg.textContent = ""; $("#" + key).classList.remove("bad"); }
+  };
   $("#f").onsubmit = async (e) => {
     e.preventDefault();
-    const v = { name: $("#name").value.trim(), category: $("#cat").value.trim(), price: $("#price").value, qty: $("#qty").value };
+    const category = $("#cat").value === NEW ? $("#newcat").value.trim() : $("#cat").value;
+    const v = { name: $("#name").value.trim(), category, price: $("#price").value, qty: $("#qty").value };
     const bad = {};
     if (!v.name) bad.name = "Enter a product name.";
-    if (!v.category) bad.cat = "Enter a category.";
+    if (!v.category) bad.cat = "Choose or enter a category.";
     if (v.price === "" || +v.price < 0) bad.price = "Enter a price of 0 or more.";
     if (v.qty === "" || +v.qty < 0 || !Number.isInteger(+v.qty)) bad.qty = "Enter a whole number, 0 or more.";
+    if (+v.price > MAX.price) bad.price = "Price can be up to " + MAX.price.toLocaleString("en-US") + ".";
+    if (+v.qty > MAX.qty) bad.qty = "Quantity can be up to " + MAX.qty.toLocaleString("en-US") + ".";
     document.querySelectorAll("[data-f]").forEach(d => { d.textContent = bad[d.dataset.f] || ""; $("#" + d.dataset.f).classList.toggle("bad", !!bad[d.dataset.f]); });
     if (Object.keys(bad).length) return;
     const sb = $("#f .btn:not(.ghost)"); sb.disabled = true;
@@ -441,6 +501,48 @@ async function formView(id) {
       state.page = 1;
       location.hash = "#/products";
     } catch (ex) { sb.disabled = false; toast(ex.message); }
+  };
+}
+
+function profileView() {
+  shell("me", "Account", `
+    <div class="crumb">Account</div><h1>My profile</h1><p class="lead">Update your name or change your password.</p>
+    <form id="f" class="formcard wide" novalidate>
+      <div class="grid2">
+        <div>
+          <h3>Profile details</h3><p class="lead">${esc(user.email)} (${esc(user.role)})</p>
+          <label for="name">Full name</label><input class="pill" id="name" autocomplete="name" maxlength="${MAX.name}" value="${esc(user.name)}">
+        </div>
+        <div>
+          <h3>Change password</h3><p class="lead">Leave blank to keep your current one.</p>
+          <label for="cur">Current password</label>${pwField("cur", 'autocomplete="current-password"')}
+          <label for="new">New password</label>${pwField("new", 'autocomplete="new-password"')}
+          <label for="again">Confirm new password</label>${pwField("again", 'autocomplete="new-password"')}
+        </div>
+      </div>
+      <p class="err" id="err" role="alert"></p>
+      <div class="btns"><button class="btn">Save changes</button></div>
+    </form>`);
+  bindEyes($("#f"));
+  $("#f").onsubmit = async (e) => {
+    e.preventDefault();
+    const err = (m) => $("#err").textContent = m;
+    const name = $("#name").value.trim(), cur = $("#cur").value, next = $("#new").value, again = $("#again").value;
+    err("");
+    if (!name) return err("Enter your full name.");
+    if (cur || next || again) {
+      if (!cur) return err("Enter your current password.");
+      if (next.length < 6) return err("Use a new password with at least 6 characters.");
+      if (next !== again) return err("The new passwords do not match.");
+    }
+    const sb = $("#f .btn"); sb.disabled = true;
+    try {
+      const d = await db.updateProfile({ name, currentPassword: cur, newPassword: next });
+      user = d.user;
+      auth.set(user, auth.get().token);
+      profileView();
+      toast("Profile saved.");
+    } catch (ex) { sb.disabled = false; err(ex.message); }
   };
 }
 
@@ -468,6 +570,7 @@ async function route() {
   if (h === "#/products" || h === "#/products/low") { state.low = h.endsWith("/low"); state.page = 1; return productsView(); }
   if (h === "#/archived") return isAdmin() ? archivedView() : dashboardView();
   if (h === "#/activity") return activityView();
+  if (h === "#/profile") return profileView();
   if (h === "#/users") return isAdmin() ? usersView() : dashboardView();
   if (h === "#/products/new") return formView();
   if (h.startsWith("#/products/edit/")) return formView(decodeURIComponent(h.split("/").pop()));
