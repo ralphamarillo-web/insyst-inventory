@@ -1,3 +1,5 @@
+The final output is on the "Final" Branch 
+
 # insyst-inventory
 
 # InSyst: Inventory System (Prototype)
